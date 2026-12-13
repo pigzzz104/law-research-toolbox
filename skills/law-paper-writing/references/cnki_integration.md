@@ -51,6 +51,7 @@
 ## 四、Zotero 双轨联动规范（替代旧硬编码脚本）
 
 1. **轨道一：已配置 `zotero` MCP（推荐）**
+   - **前置检查**：调用任何 `zotero_*` MCP 工具前，先执行 `node "<cnki-dir>/scripts/cnki.mjs" ensure-zotero`，确认 Zotero 正在运行且本地 API 就绪（若未运行将自动后台启动并等待就绪）；
    - 直接读取 `detail.json` 中每条文献的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 写入目标文库/分类（或用 `source_type="bibtex"` 批量导入 `refs.bib`）；
    - 若已通过 `cnki.mjs download` 下载验真后的 PDF，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 将 PDF 挂载至对应条目。
    - 安装与配置指引见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。

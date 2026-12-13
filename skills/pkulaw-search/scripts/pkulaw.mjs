@@ -7,10 +7,12 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   closeTaskSpaceById,
+  ensureZoteroRunning,
   loadUrlsFromOpts,
   parseBool,
   parseCliArgs,
   parseIntOpt,
+  probeZoteroLocalApi,
   runDoctor,
   runEgoScript,
 } from "./ego-runtime.mjs";
@@ -22,6 +24,7 @@ const USAGE = `北大法宝 V6 浏览器自动化检索工具 (pkulaw.mjs)
 
 命令:
   doctor         检查运行环境（Node.js 版本、ego-browser 运行态与可选 zotero-mcp）
+  ensure-zotero  检查 Zotero 桌面端与本地 API 是否就绪，未运行时自动后台启动并等待就绪
   login-check    检查登录态；未登录时打开登录页并保持窗口，提示用户手动登录
   wait-login     在用户手动完成后复核登录态并接管浏览器会话（未完成时自动再次移交）
   search         普通检索（支持司法案例 / 法律法规 + 左侧多维筛选 + 排序/翻页）
@@ -473,13 +476,23 @@ function runPkulaw(jsBody, payload) {
 async function main() {
   const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
     multiFlags: ["filter", "url"],
-    boolFlags: ["keep-space", "help"],
+    boolFlags: ["keep-space", "no-start", "help"],
   });
 
   if (cmd === "doctor") {
     const doc = runDoctor("pkulaw-search");
+    doc.zoteroMcp.runtime = await probeZoteroLocalApi(1200);
     console.log(JSON.stringify(doc, null, 2));
     if (!doc.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "ensure-zotero") {
+    const waitTimeout = parseIntOpt(opts.timeout, 25000, "timeout");
+    const autoStart = opts["no-start"] ? false : parseBool(opts["auto-start"], true);
+    const res = await ensureZoteroRunning({ timeoutMs: waitTimeout, autoStart });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 

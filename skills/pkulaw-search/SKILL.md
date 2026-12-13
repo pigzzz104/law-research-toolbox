@@ -26,6 +26,7 @@ description: Use when searching Chinese judicial cases or statutes on PKULaw (�
 | 场景 | 命令 |
 | :--- | :--- |
 | 检查运行环境与 `ego-browser` | `node "<skill-dir>/scripts/pkulaw.mjs" doctor` |
+| 检查并自动后台启动 Zotero | `node "<skill-dir>/scripts/pkulaw.mjs" ensure-zotero` |
 | 检查登录态（并保持会话） | `node "<skill-dir>/scripts/pkulaw.mjs" login-check --keep-space` |
 | 用户手动登录后复核 | `node "<skill-dir>/scripts/pkulaw.mjs" wait-login --space-id <ID>` |
 | 司法案例普通检索 + 多维筛选 | `node "<skill-dir>/scripts/pkulaw.mjs" search --space-id <ID> --keep-space --q "关键词" --filter "法院级别=最高人民法院" --filter "审理程序=再审" --limit 10` |
@@ -58,7 +59,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" close --space-id 16
 
 ## Zotero 联动（已配置 `zotero` MCP 时可选）
 
-- `detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`）：先调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case`/`statute` 条目，再调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（`caseName`/`court`/`dateDecided` 或 `nameOfAct`/`dateEnacted`），最后用 `zotero_attach_file` 挂载下载好的官方 `.doc`/`.pdf`/`.txt` 原件。
+- `detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`）：调用任何 `zotero_*` MCP 工具前先运行 `node "<skill-dir>/scripts/pkulaw.mjs" ensure-zotero`（未运行时自动后台启动并等待本地 API 就绪）；随后先调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case`/`statute` 条目，再调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（`caseName`/`court`/`dateDecided` 或 `nameOfAct`/`dateEnacted`），最后用 `zotero_attach_file` 挂载下载好的官方 `.doc`/`.pdf`/`.txt` 原件。
 
 ## 深入参考文档
 

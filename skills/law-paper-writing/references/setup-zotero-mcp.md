@@ -62,6 +62,12 @@ uv tool install zotero-mcp
 
 启用后，Agent 可直接将 **CNKI 学术论文** 与 **北大法宝案例/法规** 连同官方原件一键写入本地 Zotero 文库：
 
+0. **强制前置检查（自动后台启动 Zotero）**：调用任意 `zotero_*` MCP 工具前，先运行：
+   ```text
+   node "<cnki-dir>/scripts/cnki.mjs" ensure-zotero
+   # 或 node "<pkulaw-dir>/scripts/pkulaw.mjs" ensure-zotero
+   ```
+   脚本会先探测 `127.0.0.1:23119`（运行态与本地 API 权限）；若 Zotero 未运行，将自动在后台静默启动（macOS 使用 `open -g -j -a Zotero.app`，Windows 使用隐藏窗口分离进程启动 `zotero.exe`，支持环境变量 `ZOTERO_APP_PATH` 自定义路径）并等待本地 API 就绪后再继续。
 1. **CNKI 学术论文入库**（`cnki.mjs detail` 自带标准 `cslJson` 字段）：
    - 调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", collections=[...], tags=item.keywords, attach_mode="none")` 写入完整元数据（含中文作者、期刊/学校、卷期页码、摘要与 URL）；
    - 下载并验真 PDF 后，调用 `zotero_attach_file(item_key, file_path="<PDF绝对路径>", link_mode="import")` 挂载原文（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。

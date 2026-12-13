@@ -54,7 +54,8 @@
 
 ## 三、Zotero 入库联动（已配置 `zotero` MCP 时可选）
 
-`pkulaw.mjs detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`），可按以下三步直接归档到本地 Zotero：
-1. 调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case` 或 `statute` 条目；
-2. 紧接调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（案例：`caseName`/`court`/`dateDecided`；法规：`nameOfAct`/`dateEnacted`）；
-3. 若已通过 `pkulaw.mjs download` 下载官方 `.doc`/`.pdf`/`.txt` 原件，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载附件。详见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。
+`pkulaw.mjs detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`），可按以下流程直接归档到本地 Zotero：
+1. **前置检查**：调用任何 `zotero_*` MCP 工具前，先执行 `node "<pkulaw-dir>/scripts/pkulaw.mjs" ensure-zotero` 检查 Zotero 运行态与本地 API（未运行时自动后台启动并等待就绪）；
+2. 调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case` 或 `statute` 条目；
+3. 紧接调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（案例：`caseName`/`court`/`dateDecided`；法规：`nameOfAct`/`dateEnacted`）；
+4. 若已通过 `pkulaw.mjs download` 下载官方 `.doc`/`.pdf`/`.txt` 原件，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载附件。详见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。

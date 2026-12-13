@@ -11,7 +11,7 @@
  * - 跨平台文件名与 Windows 保留设备名 / MAX_PATH (260 字符) 严格防溢出保护。
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -259,14 +259,260 @@ export function resolveZoteroMcpStatus() {
   const uvxBin = findCommandOnSystem("uvx", [
     path.join(home, ".local", "bin", "uvx"),
   ]);
+  const desktop = resolveZoteroDesktopApp();
   return {
     optional: true,
     zoteroMcpFound: zoteroBin.found,
     zoteroMcpPath: zoteroBin.binPath,
     uvxFound: uvxBin.found,
+    zoteroDesktopInstalled: desktop.found,
+    zoteroDesktopPath: desktop.appPath,
     recommendation: zoteroBin.found
-      ? "已检测到 zotero-mcp，推荐在 MCP 配置中启用（ZOTERO_LOCAL=true）以实现检索结果一键入库与挂载 PDF。"
+      ? "已检测到 zotero-mcp，推荐在 MCP 配置中启用（ZOTERO_LOCAL=true），调用前运行 `ensure-zotero` 自动确保 Zotero 后台就绪。"
       : "未检测到 zotero-mcp（可选增强）。未安装时将自动导出标准 .ris/.bib 书目文件；如需一键入库 Zotero，建议运行 `uv tool install zotero-mcp` 并配置本地 Zotero MCP。",
+  };
+}
+
+export function resolveZoteroDesktopApp() {
+  const platform = process.platform;
+  const home = os.homedir();
+  const envPath = process.env.ZOTERO_APP_PATH?.trim();
+  if (envPath && fs.existsSync(envPath)) {
+    return { found: true, appPath: envPath, platform };
+  }
+  if (platform === "darwin") {
+    const candidates = [
+      "/Applications/Zotero.app",
+      path.join(home, "Applications", "Zotero.app"),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return { found: true, appPath: c, platform };
+    }
+    return { found: false, appPath: null, platform };
+  }
+  if (platform === "win32") {
+    const candidates = [
+      process.env.ProgramFiles ? path.join(process.env.ProgramFiles, "Zotero", "zotero.exe") : null,
+      process.env["ProgramFiles(x86)"] ? path.join(process.env["ProgramFiles(x86)"], "Zotero", "zotero.exe") : null,
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Zotero", "zotero.exe") : null,
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "Zotero", "zotero.exe") : null,
+    ].filter(Boolean);
+    for (const c of candidates) {
+      try {
+        if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+          return { found: true, appPath: c, platform };
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const onPath = findCommandOnSystem("zotero");
+    if (onPath.found) return { found: true, appPath: onPath.binPath, platform };
+    return { found: false, appPath: null, platform };
+  }
+  const onPath = findCommandOnSystem("zotero", [
+    "/usr/bin/zotero",
+    path.join(home, "Zotero", "zotero"),
+  ]);
+  if (onPath.found) return { found: true, appPath: onPath.binPath, platform };
+  return { found: false, appPath: null, platform };
+}
+
+export async function probeZoteroLocalApi(timeoutMs = 1800) {
+  const base = "http://127.0.0.1:23119";
+  let pingStatus = null;
+  let apiStatus = null;
+  try {
+    const pingRes = await fetch(`${base}/connector/ping`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    pingStatus = pingRes.status;
+    if (pingRes.status !== 200) {
+      return { running: false, localApiEnabled: false, pingStatus, apiStatus };
+    }
+  } catch {
+    return { running: false, localApiEnabled: false, pingStatus, apiStatus };
+  }
+  try {
+    const apiRes = await fetch(`${base}/api/users/0/collections?limit=1`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    apiStatus = apiRes.status;
+    return { running: true, localApiEnabled: apiRes.status === 200, pingStatus, apiStatus };
+  } catch {
+    return { running: true, localApiEnabled: false, pingStatus, apiStatus };
+  }
+}
+
+export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true } = {}) {
+  const desktop = resolveZoteroDesktopApp();
+  const initial = await probeZoteroLocalApi(1800);
+  if (initial.running && initial.localApiEnabled) {
+    return {
+      ok: true,
+      alreadyRunning: true,
+      running: true,
+      launched: false,
+      localApiEnabled: true,
+      appPath: desktop.appPath,
+      waitedMs: 0,
+      message: "Zotero 已在运行且本地 API 就绪，可直接调用 zotero-mcp。",
+    };
+  }
+  if (initial.running && !initial.localApiEnabled) {
+    return {
+      ok: false,
+      alreadyRunning: true,
+      running: true,
+      launched: false,
+      localApiEnabled: false,
+      apiStatus: initial.apiStatus,
+      appPath: desktop.appPath,
+      waitedMs: 0,
+      actionRequired: "ENABLE_ZOTERO_LOCAL_API",
+      message: `Zotero 已在运行，但本地 API 不可访问（HTTP ${initial.apiStatus ?? "ERR"}）。请在 Zotero 7 设置 → 高级中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。`,
+    };
+  }
+  if (!autoStart) {
+    return {
+      ok: false,
+      alreadyRunning: false,
+      running: false,
+      launched: false,
+      localApiEnabled: false,
+      appPath: desktop.appPath,
+      waitedMs: 0,
+      actionRequired: desktop.found ? "START_ZOTERO" : "INSTALL_ZOTERO",
+      message: desktop.found
+        ? "Zotero 当前未运行（已指定 --no-start，未自动启动）。"
+        : "未检测到本机安装 Zotero，请先前往 https://www.zotero.org/ 安装 Zotero 7+。",
+    };
+  }
+  if (!desktop.found) {
+    return {
+      ok: false,
+      alreadyRunning: false,
+      running: false,
+      launched: false,
+      localApiEnabled: false,
+      appPath: null,
+      waitedMs: 0,
+      actionRequired: "INSTALL_ZOTERO",
+      downloadUrl: "https://www.zotero.org/",
+      message: "未检测到本机安装 Zotero（可通过环境变量 ZOTERO_APP_PATH 指定路径），请先前往 https://www.zotero.org/ 安装 Zotero 7+。",
+    };
+  }
+
+  let launchError = null;
+  try {
+    let child;
+    if (process.platform === "darwin") {
+      // -g: 后台启动不抢前景焦点；-j: 隐藏应用窗口
+      child = spawn("open", ["-g", "-j", "-a", desktop.appPath], {
+        detached: true,
+        stdio: "ignore",
+      });
+    } else if (process.platform === "win32") {
+      child = spawn(desktop.appPath, [], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false,
+      });
+    } else {
+      child = spawn(desktop.appPath, [], {
+        detached: true,
+        stdio: "ignore",
+        shell: false,
+      });
+    }
+    child.on("error", (err) => {
+      launchError = err?.message || String(err);
+    });
+    child.unref();
+  } catch (err) {
+    return {
+      ok: false,
+      alreadyRunning: false,
+      running: false,
+      launched: false,
+      localApiEnabled: false,
+      appPath: desktop.appPath,
+      waitedMs: 0,
+      error: err?.message || String(err),
+      actionRequired: "START_ZOTERO_MANUALLY",
+      message: `尝试后台启动 Zotero 失败：${err?.message || String(err)}`,
+    };
+  }
+
+  const startTime = Date.now();
+  const maxWait = Math.max(3000, Number(timeoutMs) || 25000);
+  const deadline = startTime + maxWait;
+  let firstRunningAt = null;
+  let lastProbe = initial;
+
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 600));
+    if (launchError) {
+      return {
+        ok: false,
+        alreadyRunning: false,
+        running: false,
+        launched: false,
+        localApiEnabled: false,
+        appPath: desktop.appPath,
+        waitedMs: Date.now() - startTime,
+        error: launchError,
+        actionRequired: "START_ZOTERO_MANUALLY",
+        message: `后台启动 Zotero 进程出错：${launchError}`,
+      };
+    }
+    lastProbe = await probeZoteroLocalApi(1500);
+    if (lastProbe.running && lastProbe.localApiEnabled) {
+      return {
+        ok: true,
+        alreadyRunning: false,
+        running: true,
+        launched: true,
+        localApiEnabled: true,
+        appPath: desktop.appPath,
+        waitedMs: Date.now() - startTime,
+        message: "Zotero 已在后台自动启动，本地 API 已就绪。",
+      };
+    }
+    if (lastProbe.running && !lastProbe.localApiEnabled) {
+      if (!firstRunningAt) firstRunningAt = Date.now();
+      // 刚启动时给 local API 留 3 秒初始化宽限期，超时且仍返回 403 则提示开启本地 API
+      if (Date.now() - firstRunningAt >= 3000 && lastProbe.apiStatus === 403) {
+        return {
+          ok: false,
+          alreadyRunning: false,
+          running: true,
+          launched: true,
+          localApiEnabled: false,
+          apiStatus: lastProbe.apiStatus,
+          appPath: desktop.appPath,
+          waitedMs: Date.now() - startTime,
+          actionRequired: "ENABLE_ZOTERO_LOCAL_API",
+          message: "Zotero 已在后台启动，但本地 API 返回 403。请在 Zotero 7 设置 → 高级中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。",
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    alreadyRunning: false,
+    running: lastProbe.running,
+    launched: true,
+    localApiEnabled: lastProbe.localApiEnabled,
+    apiStatus: lastProbe.apiStatus,
+    appPath: desktop.appPath,
+    waitedMs: Date.now() - startTime,
+    actionRequired: lastProbe.running ? "ENABLE_ZOTERO_LOCAL_API" : "CHECK_ZOTERO_STARTUP",
+    message: lastProbe.running
+      ? "Zotero 已启动但本地 API 在超时前未就绪，请检查 Zotero 7 本地 API 开关。"
+      : `已尝试在后台启动 Zotero（${desktop.appPath}），但 ${Math.round(maxWait / 1000)} 秒内未检测到本地端口 23119 就绪，请确认 Zotero 是否弹出配置框或手动启动。`,
   };
 }
 

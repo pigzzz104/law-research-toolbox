@@ -8,10 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   closeTaskSpaceById,
+  ensureZoteroRunning,
   loadUrlsFromOpts,
   parseBool,
   parseCliArgs,
   parseIntOpt,
+  probeZoteroLocalApi,
   readTextFileSmart,
   runDoctor,
   runEgoScript,
@@ -50,6 +52,7 @@ const USAGE = `中国知网 (CNKI) 浏览器自动化检索工具 (cnki.mjs)
 
 命令:
   doctor         检查运行环境（Node.js 版本、ego-browser 运行态与可选 zotero-mcp）
+  ensure-zotero  检查 Zotero 桌面端与本地 API 是否就绪，未运行时自动后台启动并等待就绪
   login-check    检查知网机构/个人登录态；未登录时打开页面并移交用户手动登录
   wait-login     在用户手动登录或过验证码后复核登录态并接管会话
   search         基础/高级检索（支持学术期刊/学位论文 + CSSCI/北大核心/CLSCI 筛选 + 排序翻页）
@@ -349,13 +352,23 @@ function normalizeSourceKeys(raw) {
 async function main() {
   const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
     multiFlags: ["url"],
-    boolFlags: ["keep-space", "clsci", "help"],
+    boolFlags: ["keep-space", "clsci", "no-start", "help"],
   });
 
   if (cmd === "doctor") {
     const doc = runDoctor("cnki-search");
+    doc.zoteroMcp.runtime = await probeZoteroLocalApi(1200);
     console.log(JSON.stringify(doc, null, 2));
     if (!doc.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "ensure-zotero") {
+    const waitTimeout = parseIntOpt(opts.timeout, 25000, "timeout");
+    const autoStart = opts["no-start"] ? false : parseBool(opts["auto-start"], true);
+    const res = await ensureZoteroRunning({ timeoutMs: waitTimeout, autoStart });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 

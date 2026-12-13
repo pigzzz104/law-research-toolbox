@@ -25,6 +25,7 @@ description: Use when searching Chinese academic papers, law journal articles, o
 | 场景 | 命令 |
 | :--- | :--- |
 | 环境与 `zotero-mcp` 自检 | `node "<skill-dir>/scripts/cnki.mjs" doctor` |
+| 检查并自动后台启动 Zotero | `node "<skill-dir>/scripts/cnki.mjs" ensure-zotero` |
 | 检查知网机构/个人登录态 | `node "<skill-dir>/scripts/cnki.mjs" login-check --keep-space` |
 | 手动登录/过滑块后复核 | `node "<skill-dir>/scripts/cnki.mjs" wait-login --space-id <ID>` |
 | 法学核心期刊检索（CSSCI+CLSCI） | `node "<skill-dir>/scripts/cnki.mjs" search --space-id <ID> --keep-space --type journal --q "法教义学" --field TKA --source CSSCI --clsci --year-from 2021 --sort cite-desc --limit 15 --out "<绝对路径>/search.json"` |
@@ -37,7 +38,7 @@ description: Use when searching Chinese academic papers, law journal articles, o
 
 ## Zotero 联动策略
 
-- **已配置 `zotero` MCP 时**：直接读取 `detail` 返回的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 入库，并用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载已下载 PDF（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。
+- **已配置 `zotero` MCP 时**：调用任何 `zotero_*` 工具前，先运行 `node "<skill-dir>/scripts/cnki.mjs" ensure-zotero`（未运行时自动后台启动 Zotero 并等待本地 API 就绪）；随后直接读取 `detail` 返回的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 入库，并用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载已下载 PDF（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。
 - **未配置 `zotero` MCP 时**：运行 `cite --in detail.json --ris refs.ris` 导出标准 `.ris` 文件，用户双击即可导入 Zotero / EndNote / NoteExpress。
 
 ## 深入参考文档
