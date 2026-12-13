@@ -1,0 +1,775 @@
+#!/usr/bin/env node
+/**
+ * 北大法宝 V6 浏览器自动化检索、筛选与文档下载工具（基于 ego-runtime.mjs）。
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import {
+  closeTaskSpaceById,
+  loadUrlsFromOpts,
+  parseBool,
+  parseCliArgs,
+  runDoctor,
+  runEgoScript,
+} from "./ego-runtime.mjs";
+
+const USAGE = `北大法宝 V6 浏览器自动化检索工具 (pkulaw.mjs)
+
+用法:
+  node pkulaw.mjs <命令> [选项]
+
+命令:
+  doctor         检查运行环境（Node.js 版本、ego-browser 运行态与可选 zotero-mcp）
+  login-check    检查登录态；未登录时打开登录页并保持窗口，提示用户手动登录
+  wait-login     在用户手动完成后复核登录态并接管浏览器会话（未完成时自动再次移交）
+  search         普通检索（支持司法案例 / 法律法规 + 左侧多维筛选 + 排序/翻页）
+  advanced       高级检索（多字段 + 逻辑词 + 段落限定 + 词距 + 左侧多维筛选）
+  detail         提取单篇/多篇文书完整结构化内容（元数据 + 全文 + 本院认为/裁判结果）
+  download       下载北大法宝官方导出文档（Word/WPS/PDF/TXT/HTML/纯净版）
+  close          关闭并清理 ego-browser 任务空间
+
+通用选项:
+  --space-id <N>       复用已有的 ego-browser TaskSpace ID
+  --keep-space         命令结束后不关闭 TaskSpace（便于多步连续操作）
+  --timeout <ms>       页面导航超时毫秒数（默认 30000）
+  --out <path>         将 JSON/文本结果保存到绝对路径
+
+search 选项:
+  --db <case|law>      数据库频道：case(司法案例, 默认) | law(法律法规)
+  --q <text>           检索关键词
+  --filter <维度=值>   左侧筛选条件，可重复传入多次（支持中文维度名或 searchname）
+  --sort <mode>        排序：relevance(相关度) | date-desc(审结/公布日期降序) | date-asc(升序)
+  --page <N>           页码（从 1 开始，默认 1）
+  --limit <N>          返回条数上限（默认 20）
+
+advanced 选项:
+  --db <case|law>      数据库频道：case(默认) | law
+  --title / --title2 / --title-op <并且|或者|不含>
+  --fulltext / --fulltext2 / --fulltext-op <并且|或者|不含>
+  --section <name>     全文段落限定（案例库）：不限|审理经过|辩方观点|诉讼请求|争议焦点|法院查明|法院认为|裁判结果
+  --proximity <mode>   全文词距（仅 --section 不限时有效）：同篇|同段|同句|间隔（配 --distance <N>）
+  --case-no / --case-no2 / --case-no-op
+  --gist / --gist2 / --gist-op
+  --party / --party2 / --party-op
+  --filter <维度=值>   检索后左侧聚类筛选，可多次传入
+  --sort / --page / --limit
+
+detail / download 选项:
+  --url <url>          文书详情页 URL，可重复传入多次
+  --urls-file <path>   包含 URL 列表的文本或检索结果 JSON 文件路径
+  --delay <ms>         批量抓取/下载节流间隔（detail 默认 1800，download 默认 2500）
+  --format <fmt>       下载格式：word(默认)|wps|pdf|txt|html|pure
+  --keep-fields <bool> 是否保留字段信息（默认 true）
+  --keep-related <bool> 是否保留法宝联想（默认 false）
+  --out-dir <dir>      下载保存目录（绝对路径）
+  --out <file>         单篇下载保存的完整绝对路径
+`;
+
+function parseFilters(rawFilters) {
+  return rawFilters.map((f) => {
+    const idx = f.indexOf("=");
+    if (idx === -1) throw new Error(`筛选参数格式错误（应为 "维度=值"）: ${f}`);
+    return { dim: f.slice(0, idx).trim(), value: f.slice(idx + 1).trim() };
+  });
+}
+
+const PKULAW_HELPERS = String.raw`
+async function detectAuthAndCaptcha(page) {
+  const captchaRequired = await detectVisibleCaptcha(page);
+  const info = await page.evaluate(() => {
+    const url = location.href;
+    const title = document.title;
+    const bodyText = (document.body?.innerText || "").slice(0, 1500);
+    const headerScope = document.querySelector('header, .header, .logo-nav, .top-nav, .nav-wrap') || document.body;
+    const loginBtns = [...headerScope.querySelectorAll('a, button, span')].filter(el => {
+      const t = (el.innerText || "").trim();
+      return /^(登录|立即登录|请登录|登录\/注册)$/.test(t) && el.offsetParent !== null;
+    });
+    const userEl = [...headerScope.querySelectorAll('.user-name, .login-name, .account, [class*="user"], [class*="account"], a, span, div')]
+      .find(el => {
+        const t = (el.innerText || "").trim();
+        if (!t || t.length > 40 || el.offsetParent === null) return false;
+        return /^(carsi\d+|fb_|user_|1\d{10}$)/i.test(t) || (el.className?.toString().includes('user-name') && !/登录/.test(t));
+      });
+    const hasLogout = [...document.querySelectorAll('a, span, button')].some(el => /^(退出|退出登录)$/.test((el.innerText || "").trim()));
+    const onLoginPage = /login|passport|carsi|sso/i.test(url) || /用户登录|机构登录/.test(title);
+    const loggedIn = !onLoginPage && (!!userEl || hasLogout || (loginBtns.length === 0 && /pkulaw\.com/.test(url) && !/请先登录/.test(bodyText)));
+    return { url, title, loggedIn, account: userEl ? userEl.innerText.trim() : null, onLoginPage };
+  });
+  return { ...info, captchaRequired };
+}
+
+async function applyCaseOrLawFacet(page, dim, value, isAdvanced, db) {
+  const CASE_DIM_MAP = {
+    "案由": "CategoryIntegration",
+    "参照级别": "CaseGrade",
+    "案件类型": "CaseClass",
+    "专题分类": "SubjectClassSpecialType",
+    "法院级别": "CourtGrade",
+    "审理法院": "LastInstanceCourt",
+    "审理程序": "TrialStep",
+    "文书类型": "DocumentAttr",
+    "审结年份": "LastInstanceDate",
+    "结果类型": "CaseResultType",
+    "刑罚": "PenaltyCodes",
+    "标的额": "AmountOfSubject",
+    "案件受理费": "CaseAcceptanceFeeNum",
+    "文书篇幅": "WordNum",
+    "公开类型": "NoPublicReason",
+    "开庭公告": "AnocsInfoList",
+  };
+  const LAW_DIM_MAP = {
+    "相关提示": "RelatedPrompted",
+    "效力位阶": "EffectivenessDic",
+    "专题分类": "SpecialType",
+    "制定机关": "IssueDepartment",
+    "时效性": "TimelinessDic",
+    "法规类别": "Category",
+    "公布年份": "IssueDate",
+  };
+  const activeMap = db === "law" ? LAW_DIM_MAP : CASE_DIM_MAP;
+  const searchname = activeMap[dim] || dim;
+  const reverseMap = Object.fromEntries(Object.entries(activeMap).map(([cn, en]) => [en, cn]));
+  const dimLabel = reverseMap[dim] || dim;
+
+  if (!isAdvanced) {
+    const portSel = 'ul[portid="' + searchname + 'port"]';
+    const hasItems = await page.evaluate((sel) => {
+      const u = document.querySelector(sel);
+      return u ? u.querySelectorAll('a').length : 0;
+    }, portSel);
+    if (hasItems === 0) {
+      const foldSel = 'a.fold[searchname="' + searchname + '"]';
+      const foldExists = await page.evaluate((s) => !!document.querySelector(s), foldSel);
+      if (foldExists) {
+        await page.click(foldSel, { label: "expand filter " + dim });
+        await page.waitForTimeout(1500);
+      }
+    }
+    const clicked = await page.evaluate(({ portSel, val }) => {
+      const u = document.querySelector(portSel);
+      if (!u) return { ok: false, reason: "未找到筛选容器 " + portSel };
+      const links = [...u.querySelectorAll('a')].filter(a => {
+        const t = a.innerText.replace(/\s+/g, ' ').trim();
+        return t && t !== '实证应用' && t !== '更多' && t !== '展开';
+      });
+      let target = links.find(a => a.innerText.replace(/\(\d+\)/g, '').replace(/\s+/g, '').trim() === val.replace(/\s+/g, ''));
+      if (!target) target = links.find(a => a.innerText.includes(val));
+      if (!target) {
+        return { ok: false, reason: "未匹配到选项: " + val, available: links.slice(0, 12).map(a => a.innerText.replace(/\s+/g, ' ').trim()) };
+      }
+      target.click();
+      return { ok: true, matched: target.innerText.replace(/\s+/g, ' ').trim() };
+    }, { portSel, val: value });
+    if (clicked.ok) await page.waitForTimeout(2600);
+    return { dim, value, ...clicked };
+  }
+
+  const treeIdx = await page.evaluate((targetLabel) => {
+    const trees = [...document.querySelectorAll('.left-tree-content')];
+    return trees.findIndex(t => {
+      const firstLine = (t.innerText || "").split(/\n/)[0].trim();
+      return firstLine.includes(targetLabel) || (t.innerText || "").slice(0, 30).includes(targetLabel);
+    });
+  }, dimLabel);
+  if (treeIdx === -1) return { dim, value, ok: false, reason: "高级检索左侧未找到维度: " + dim };
+
+  const isCollapsed = await page.evaluate((idx) => !!document.querySelectorAll('.left-tree-content')[idx]?.querySelector('.noShow-tree-content'), treeIdx);
+  if (isCollapsed) {
+    await page.evaluate((idx) => {
+      const t = document.querySelectorAll('.left-tree-content')[idx];
+      const target = t?.querySelector('.add_icon') || t?.querySelector('.noShow-tree-content .content') || t?.querySelector('.noShow-tree-content');
+      target?.click();
+    }, treeIdx);
+    await page.waitForTimeout(1600);
+  }
+
+  const clickRes = await page.evaluate(({ idx, val }) => {
+    const t = document.querySelectorAll('.left-tree-content')[idx];
+    if (!t) return { ok: false, reason: "维度节点消失" };
+    const candidates = [...t.querySelectorAll('.el-tree-node__label, .label, .custom-tree-node, li, a, span')].filter(el => {
+      const txt = (el.innerText || "").trim();
+      if (!txt || txt.length > 60 || el.children.length > 2) return false;
+      return txt.includes('(') || txt === val;
+    });
+    let target = candidates.find(el => el.innerText.replace(/\(\d+\)/g, '').replace(/实证应用|/g, '').replace(/\s+/g, '').trim() === val.replace(/\s+/g, ''));
+    if (!target) target = candidates.find(el => el.innerText.includes(val));
+    if (!target) {
+      return { ok: false, reason: "未在维度中匹配到值: " + val, available: [...new Set(candidates.map(e => e.innerText.replace(/\s+/g, ' ').trim()))].slice(0, 12) };
+    }
+    target.click();
+    return { ok: true, matched: target.innerText.replace(/\s+/g, ' ').trim() };
+  }, { idx: treeIdx, val: value });
+  if (clickRes.ok) await page.waitForTimeout(2600);
+  return { dim, value, ...clickRes };
+}
+
+async function applySort(page, sortMode, isAdvanced) {
+  if (!sortMode) return { applied: false };
+  const labelMap = {
+    "relevance": ["综合推荐", "相关度", "按相关度"],
+    "date-desc": ["↓ 审结日期", "审结日期降序", "↓ 公布日期", "公布日期降序", "最新"],
+    "date-asc": ["↑ 审结日期", "审结日期升序", "↑ 公布日期", "公布日期升序"],
+  };
+  const targets = labelMap[sortMode];
+  if (!targets) return { applied: false, reason: "未知排序模式: " + sortMode };
+
+  if (isAdvanced) {
+    const res = await page.evaluate(async (labels) => {
+      const trigger = [...document.querySelectorAll('.el-dropdown-link, span, a')].find(el => /排序：/.test(el.innerText.trim()) && el.offsetParent !== null);
+      if (!trigger) return { applied: false, reason: "未找到高级检索排序下拉按钮" };
+      trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      trigger.click();
+      await new Promise(r => setTimeout(r, 450));
+      const ctrlId = trigger.getAttribute('aria-controls');
+      const targetMenu = ctrlId ? document.getElementById(ctrlId) : null;
+      const menus = targetMenu ? [targetMenu] : [...document.querySelectorAll('.el-dropdown-menu')].filter(m => m.offsetParent !== null || getComputedStyle(m).display !== 'none');
+      const items = menus.flatMap(m => [...m.querySelectorAll('.el-dropdown-menu__item, li')]);
+      const match = items.find(it => labels.some(lb => it.innerText.includes(lb)));
+      if (!match) return { applied: false, reason: "未找到排序项", available: items.map(i => i.innerText.trim()) };
+      match.click();
+      return { applied: true, matched: match.innerText.trim() };
+    }, targets);
+    if (res.applied) await page.waitForTimeout(2200);
+    return res;
+  }
+  const res = await page.evaluate((labels) => {
+    const links = [...document.querySelectorAll('.sort a, .order a, [class*="sort"] a, [class*="sort"] span, li a')].filter(e => e.offsetParent !== null);
+    const match = links.find(a => labels.some(lb => a.innerText.includes(lb)));
+    if (!match) return { applied: false, reason: "未找到普通检索排序控件" };
+    match.click();
+    return { applied: true, matched: match.innerText.trim() };
+  }, targets);
+  if (res.applied) await page.waitForTimeout(2200);
+  return res;
+}
+
+async function gotoResultPage(page, pageNum) {
+  if (!pageNum || pageNum <= 1) return { paged: false };
+  const ok = await page.evaluate((num) => {
+    const pagerLinks = [...document.querySelectorAll('.el-pager li, .pagination a, .page a, [class*="page"] a, [class*="pager"] li')]
+      .filter(el => el.innerText.trim() === String(num) && el.offsetParent !== null);
+    if (pagerLinks.length > 0) { pagerLinks[0].click(); return { paged: true, method: "click-number" }; }
+    const jumpInput = document.querySelector('.el-pagination__editor input, input[class*="page"], #txtPageIndex');
+    if (jumpInput) {
+      jumpInput.value = String(num);
+      jumpInput.dispatchEvent(new Event('input', { bubbles: true }));
+      jumpInput.dispatchEvent(new Event('change', { bubbles: true }));
+      jumpInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      return { paged: true, method: "jump-input" };
+    }
+    return { paged: false, reason: "未找到翻页控件" };
+  }, pageNum);
+  if (ok.paged) await page.waitForTimeout(2600);
+  return ok;
+}
+
+async function extractResultRows(page, db, limit) {
+  const linkPattern = db === "law" ? "/chl/" : "/pfnl/";
+  return await page.evaluate(({ linkPattern, limit }) => {
+    const totalEl = document.querySelector('.total-num, .result-count, .el-pagination__total, .count, .search-result-count, .list-title span, #totalCount, .total, .search-num, .case-num');
+    let totalText = totalEl?.innerText?.replace(/\s+/g, ' ').trim() || null;
+    if (!totalText) {
+      const m = (document.body?.innerText || "").match(/共\s*[\d,]+\s*[篇条]/);
+      if (m) totalText = m[0].replace(/\s+/g, '');
+    }
+    const seen = new Set();
+    const rows = [];
+    const detailPathRe = linkPattern === "/chl/" ? /\/chl\/[a-z0-9]+\.html/i : /\/pfnl\/[a-z0-9]+\.html/i;
+    const anchors = [...document.querySelectorAll('a[href*="' + linkPattern + '"]')].filter(a => a.offsetParent !== null);
+    for (const a of anchors) {
+      const href = a.href;
+      if (/\/apps\/knowledge-graph\//i.test(href) || !detailPathRe.test(href)) continue;
+      const baseHref = href.split('?')[0];
+      if (seen.has(baseHref)) continue;
+      const title = a.innerText.replace(/\s+/g, ' ').trim();
+      if (!title || title.length < 3 || /^(查看|详情|展开|更多|法规图谱|法宝联想)$/.test(title)) continue;
+      seen.add(baseHref);
+      const container = a.closest('tr, li, .list-item, .result-item, .block, .item, .list-wrap > div') || a.parentElement?.parentElement;
+      const metaRaw = (container?.innerText || "").replace(/\s+/g, ' ').trim();
+      const caseNoMatch = metaRaw.match(/[（(]\d{4}[）)][^/\s]{2,25}号/);
+      const dateMatch = metaRaw.match(/\d{4}[.\-/]\d{2}[.\-/]\d{2}/);
+      const gradeMatch = metaRaw.match(/(指导性案例|参考案例|公报案例|典型案例|参阅案例|评析案例|优秀案例|经典案例|应用案例|法宝推荐|普通案例)/);
+      rows.push({
+        index: rows.length + 1,
+        title,
+        href: baseHref,
+        fullHref: href,
+        caseNo: caseNoMatch ? caseNoMatch[0] : null,
+        date: dateMatch ? dateMatch[0] : null,
+        grade: gradeMatch ? gradeMatch[1] : null,
+        snippet: metaRaw.slice(0, 320),
+      });
+      if (rows.length >= limit) break;
+    }
+    return { url: location.href, totalText, count: rows.length, rows };
+  }, { linkPattern, limit });
+}
+`;
+
+function runPkulaw(jsBody, payload) {
+  return runEgoScript(jsBody, payload, { extraHelpers: PKULAW_HELPERS });
+}
+
+async function main() {
+  const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
+    multiFlags: ["filter", "url"],
+    boolFlags: ["keep-space", "help"],
+  });
+
+  if (cmd === "doctor") {
+    const doc = runDoctor("pkulaw-search");
+    console.log(JSON.stringify(doc, null, 2));
+    if (!doc.ok) process.exitCode = 1;
+    return;
+  }
+
+  const spaceId = opts["space-id"] !== undefined ? Number(opts["space-id"]) : null;
+  const keepSpace = parseBool(opts["keep-space"], false);
+  const timeout = Number(opts.timeout || 30000);
+  let result;
+
+  if (cmd === "close") {
+    result = closeTaskSpaceById(spaceId);
+  } else if (cmd === "login-check") {
+    const targetUrl = opts.db === "law" ? "https://www.pkulaw.com/law" : "https://www.pkulaw.com/case";
+    result = runPkulaw(
+      String.raw`
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        await page.goto(PAYLOAD.targetUrl, { timeout: PAYLOAD.timeout });
+        await page.waitForTimeout(2200);
+        const auth = await detectAuthAndCaptcha(page);
+        if (!auth.loggedIn || auth.captchaRequired) {
+          if (!auth.loggedIn && !auth.onLoginPage) {
+            const loginHref = await page.evaluate(() => {
+              const a = [...document.querySelectorAll('a')].find(el => /^(登录|立即登录|请登录)$/.test(el.innerText.trim()) && el.offsetParent !== null);
+              return a?.href || null;
+            });
+            if (loginHref && loginHref.startsWith("http")) {
+              await page.goto(loginHref, { timeout: PAYLOAD.timeout });
+              await page.waitForTimeout(1500);
+            } else {
+              await page.evaluate(() => {
+                const a = [...document.querySelectorAll('a, span, button')].find(el => /^(登录|立即登录|请登录)$/.test(el.innerText.trim()) && el.offsetParent !== null);
+                a?.click();
+              });
+              await page.waitForTimeout(1500);
+            }
+          }
+          await task.handOff();
+          emitResult({
+            ok: true,
+            spaceId: task.spaceId,
+            ...auth,
+            actionRequired: auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN",
+            message: auth.captchaRequired
+              ? "检测到北大法宝人机验证，请在浏览器窗口中手动完成验证后告知继续。"
+              : "当前尚未登录北大法宝。已打开登录页面并移交浏览器控制权，请手动完成登录（支持账号密码、微信扫码或 CARSI 高校机构认证）后告知继续。",
+          });
+        } else {
+          if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          emitResult({
+            ok: true,
+            spaceId: task.spaceId,
+            spaceKept: PAYLOAD.keepSpace,
+            ...auth,
+            message: "北大法宝已处于登录状态" + (auth.account ? "（账号：" + auth.account + "）" : ""),
+          });
+        }
+      `,
+      { spaceId, targetUrl, timeout, keepSpace },
+    );
+  } else if (cmd === "wait-login") {
+    if (spaceId === null) throw new Error("wait-login 命令需要传入 --space-id <N>");
+    result = runPkulaw(
+      String.raw`
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        await page.waitForTimeout(1000);
+        let auth = await detectAuthAndCaptcha(page);
+        if (!auth.loggedIn && !auth.captchaRequired) {
+          await page.goto("https://www.pkulaw.com/case", { timeout: PAYLOAD.timeout });
+          await page.waitForTimeout(2200);
+          auth = await detectAuthAndCaptcha(page);
+        }
+        const verified = auth.loggedIn && !auth.captchaRequired;
+        if (!verified) await task.handOff();
+        emitResult({
+          ok: verified,
+          spaceId: task.spaceId,
+          spaceKept: true,
+          ...auth,
+          actionRequired: verified ? undefined : (auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN"),
+          message: verified
+            ? "登录态核验通过" + (auth.account ? "（账号：" + auth.account + "）" : "")
+            : (auth.captchaRequired
+              ? "检测到人机验证，已重新移交浏览器控制权，请用户手动完成后告知继续。"
+              : "仍未检测到登录态，已重新移交浏览器控制权，请确认已完成登录后告知继续。"),
+        });
+      `,
+      { spaceId, timeout },
+    );
+  } else if (cmd === "search") {
+    const db = opts.db || "case";
+    const q = opts.q || "";
+    const filters = parseFilters(opts.filter);
+    const sort = opts.sort || null;
+    const pageNum = Number(opts.page || 1);
+    const limit = Number(opts.limit || 20);
+    const entryUrl = db === "law" ? "https://www.pkulaw.com/law" : "https://www.pkulaw.com/case";
+
+    result = runPkulaw(
+      String.raw`
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
+        await page.waitForTimeout(2000);
+        const auth = await detectAuthAndCaptcha(page);
+        if (!auth.loggedIn || auth.captchaRequired) {
+          await task.handOff();
+          emitResult({
+            ok: false,
+            spaceId: task.spaceId,
+            ...auth,
+            actionRequired: auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN",
+            message: auth.captchaRequired ? "触发人机验证，请用户手动完成后继续。" : "未登录北大法宝，请用户在浏览器中手动登录后继续。",
+          });
+        } else {
+          if (PAYLOAD.q) {
+            const inputSel = 'input[placeholder="请输入检索内容"], input#txtSearch, input.search-input';
+            await page.waitForSelector(inputSel, { state: "visible", timeout: 15000 });
+            await page.fill(inputSel, PAYLOAD.q);
+            const clicked = await page.evaluate(() => {
+              const btns = [...document.querySelectorAll('a, button, input[type="button"]')].filter(el => {
+                const t = (el.innerText || el.value || "").trim();
+                return /^(检索|搜索)$/.test(t) && el.offsetParent !== null;
+              });
+              if (btns.length > 0) { btns[0].click(); return true; }
+              return false;
+            });
+            if (!clicked) await page.press(inputSel, "Enter");
+            await page.waitForTimeout(3500);
+          }
+          const filterLogs = [];
+          for (const f of PAYLOAD.filters) {
+            filterLogs.push(await applyCaseOrLawFacet(page, f.dim, f.value, false, PAYLOAD.db));
+          }
+          const sortRes = await applySort(page, PAYLOAD.sort, false);
+          const pageRes = await gotoResultPage(page, PAYLOAD.pageNum);
+          const afterAuth = await detectAuthAndCaptcha(page);
+          const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
+          if (afterAuth.captchaRequired) await task.handOff();
+          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          emitResult({
+            ok: !afterAuth.captchaRequired,
+            spaceId: task.spaceId,
+            spaceKept: PAYLOAD.keepSpace || afterAuth.captchaRequired,
+            account: auth.account,
+            captchaRequired: afterAuth.captchaRequired,
+            actionRequired: afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            message: afterAuth.captchaRequired ? "检索过程中触发人机验证，已移交控制权，请用户手动完成后继续。" : undefined,
+            query: { db: PAYLOAD.db, q: PAYLOAD.q, filters: PAYLOAD.filters, sort: PAYLOAD.sort, page: PAYLOAD.pageNum },
+            filterLogs,
+            sortRes,
+            pageRes,
+            ...data,
+          });
+        }
+      `,
+      { spaceId, keepSpace, timeout, db, q, filters, sort, pageNum, limit, entryUrl },
+    );
+  } else if (cmd === "advanced") {
+    const db = opts.db || "case";
+    const entryUrl = db === "law" ? "https://www.pkulaw.com/advanced/law/chl" : "https://www.pkulaw.com/advanced/case/pfnl";
+    const filters = parseFilters(opts.filter);
+    const sort = opts.sort || null;
+    const pageNum = Number(opts.page || 1);
+    const limit = Number(opts.limit || 20);
+    const advParams = {
+      title: opts.title || "", title2: opts.title2 || "", titleOp: opts["title-op"] || "并且",
+      fulltext: opts.fulltext || "", fulltext2: opts.fulltext2 || "", fulltextOp: opts["fulltext-op"] || "并且",
+      section: opts.section || "不限", proximity: opts.proximity || "同篇", distance: opts.distance ? String(opts.distance) : "",
+      caseNo: opts["case-no"] || "", caseNo2: opts["case-no2"] || "", caseNoOp: opts["case-no-op"] || "并且",
+      gist: opts.gist || "", gist2: opts.gist2 || "", gistOp: opts["gist-op"] || "并且",
+      party: opts.party || "", party2: opts.party2 || "", partyOp: opts["party-op"] || "并且",
+    };
+
+    result = runPkulaw(
+      String.raw`
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
+        await page.waitForTimeout(2500);
+        const auth = await detectAuthAndCaptcha(page);
+        if (!auth.loggedIn || auth.captchaRequired) {
+          await task.handOff();
+          emitResult({
+            ok: false,
+            spaceId: task.spaceId,
+            ...auth,
+            actionRequired: auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN",
+            message: auth.captchaRequired ? "触发人机验证，请用户手动完成后继续。" : "未登录北大法宝，请用户在浏览器中手动登录后继续。",
+          });
+        } else {
+          await page.waitForSelector('input[name="FullText"], input[name="Title"]', { state: "visible", timeout: 15000 });
+          async function pickElDropdown(locatorSpec, targetLabel) {
+            return await page.evaluate(async ({ spec, label }) => {
+              const form = document.querySelector('.adv-form-wrap') || document.body;
+              const inputs = [...form.querySelectorAll('input')];
+              let inp = typeof spec === 'number' ? inputs[spec] : inputs.find(i => i.readOnly && i.value === spec?.byValue);
+              if (!inp) return { ok: false, reason: "未找到下拉框控件: " + JSON.stringify(spec) };
+              if (inp.value === label) return { ok: true, already: true };
+              inp.scrollIntoView({ block: 'center' });
+              inp.click();
+              await new Promise(r => setTimeout(r, 450));
+              const popups = [...document.querySelectorAll('.el-select-dropdown')].filter(d => {
+                const st = getComputedStyle(d);
+                return st.display !== 'none' && st.visibility !== 'hidden' && d.offsetParent !== null;
+              });
+              popups.sort((a, b) => (parseInt(getComputedStyle(b).zIndex) || 0) - (parseInt(getComputedStyle(a).zIndex) || 0));
+              let items = [];
+              for (const p of popups) {
+                const curItems = [...p.querySelectorAll('.el-select-dropdown__item')];
+                const match = curItems.find(it => it.innerText.replace(/\s+/g, '').includes(label.replace(/\s+/g, '')));
+                if (match) { match.click(); await new Promise(r => setTimeout(r, 300)); return { ok: true, selected: match.innerText.trim() }; }
+                items.push(...curItems.map(x => x.innerText.trim()));
+              }
+              document.body.click();
+              return { ok: false, reason: "未找到下拉选项: " + label, available: [...new Set(items)] };
+            }, { spec: locatorSpec, label: targetLabel });
+          }
+          async function pickFieldOpDropdown(nameAttr, targetLabel) {
+            return await page.evaluate(async ({ nameAttr, label }) => {
+              const firstInp = document.querySelector('input[name="' + nameAttr + '"]');
+              const row = firstInp?.closest('.col-form, .box, .list, .el-form-item') || firstInp?.parentElement?.parentElement?.parentElement;
+              if (!row) return { ok: false, reason: "未找到字段行容器: " + nameAttr };
+              const opInp = [...row.querySelectorAll('input[readonly]')].find(i => /^(并且|或者|不含)$/.test(i.value));
+              if (!opInp) return { ok: false, reason: "未找到逻辑关系下拉框: " + nameAttr };
+              if (opInp.value === label) return { ok: true, already: true };
+              opInp.scrollIntoView({ block: 'center' });
+              opInp.click();
+              await new Promise(r => setTimeout(r, 450));
+              const popups = [...document.querySelectorAll('.el-select-dropdown')].filter(d => {
+                const st = getComputedStyle(d);
+                return st.display !== 'none' && st.visibility !== 'hidden' && d.offsetParent !== null;
+              });
+              popups.sort((a, b) => (parseInt(getComputedStyle(b).zIndex) || 0) - (parseInt(getComputedStyle(a).zIndex) || 0));
+              for (const p of popups) {
+                const match = [...p.querySelectorAll('.el-select-dropdown__item')].find(it => it.innerText.replace(/\s+/g, '').includes(label.replace(/\s+/g, '')));
+                if (match) { match.click(); await new Promise(r => setTimeout(r, 300)); return { ok: true, selected: match.innerText.trim() }; }
+              }
+              document.body.click();
+              return { ok: false, reason: "未找到逻辑词选项: " + label };
+            }, { nameAttr, label: targetLabel });
+          }
+
+          const p = PAYLOAD.advParams;
+          const fieldLogs = [];
+          async function fillPair(nameAttr, v1, v2, op) {
+            if (v1) { await page.fill('input[name="' + nameAttr + '"] >> nth=0', v1); fieldLogs.push({ field: nameAttr + "[0]", val: v1 }); }
+            if (v2) {
+              if (op && op !== "并且") fieldLogs.push({ field: nameAttr + ".op", ...(await pickFieldOpDropdown(nameAttr, op)) });
+              await page.fill('input[name="' + nameAttr + '"] >> nth=1', v2);
+              fieldLogs.push({ field: nameAttr + "[1]", val: v2 });
+            }
+          }
+
+          if (PAYLOAD.db === "case") {
+            await fillPair("Title", p.title, p.title2, p.titleOp);
+            if (p.section && p.section !== "不限") fieldLogs.push({ field: "FullText.section", ...(await pickElDropdown({ byValue: "不限" }, p.section)) });
+            await fillPair("FullText", p.fulltext, p.fulltext2, p.fulltextOp);
+            if (p.proximity && p.proximity !== "同篇") {
+              if (p.section && p.section !== "不限") {
+                fieldLogs.push({ field: "FullText.proximity", ok: true, skipped: true, reason: "已限定特定段落（" + p.section + "），法宝界面仅在段落为“不限”时提供词距选项" });
+              } else {
+                fieldLogs.push({ field: "FullText.proximity", ...(await pickElDropdown({ byValue: "同篇" }, p.proximity)) });
+                if (p.proximity === "间隔" && p.distance) {
+                  await page.evaluate((dist) => {
+                    const numInp = document.querySelector('.adv-form-wrap input[type="number"]');
+                    if (numInp) { numInp.value = dist; numInp.dispatchEvent(new Event('input', { bubbles: true })); numInp.dispatchEvent(new Event('change', { bubbles: true })); }
+                  }, p.distance);
+                  fieldLogs.push({ field: "FullText.distance", val: p.distance });
+                }
+              }
+            }
+            await fillPair("CaseFlag", p.caseNo, p.caseNo2, p.caseNoOp);
+            await fillPair("CaseGist", p.gist, p.gist2, p.gistOp);
+            await fillPair("Party", p.party, p.party2, p.partyOp);
+          } else {
+            await fillPair("Title", p.title, p.title2, p.titleOp);
+            await fillPair("FullText", p.fulltext, p.fulltext2, p.fulltextOp);
+          }
+
+          await page.click('button.function-btn.el-button--primary', { label: "submit advanced search" });
+          await page.waitForTimeout(3500);
+          const filterLogs = [];
+          for (const f of PAYLOAD.filters) filterLogs.push(await applyCaseOrLawFacet(page, f.dim, f.value, true, PAYLOAD.db));
+          const sortRes = await applySort(page, PAYLOAD.sort, true);
+          const pageRes = await gotoResultPage(page, PAYLOAD.pageNum);
+          const afterAuth = await detectAuthAndCaptcha(page);
+          const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
+          if (afterAuth.captchaRequired) await task.handOff();
+          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          emitResult({
+            ok: !afterAuth.captchaRequired,
+            spaceId: task.spaceId,
+            spaceKept: PAYLOAD.keepSpace || afterAuth.captchaRequired,
+            account: auth.account,
+            captchaRequired: afterAuth.captchaRequired,
+            actionRequired: afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            message: afterAuth.captchaRequired ? "高级检索过程中触发人机验证，已移交控制权，请用户手动完成后继续。" : undefined,
+            fieldLogs,
+            filterLogs,
+            sortRes,
+            pageRes,
+            ...data,
+          });
+        }
+      `,
+      { spaceId, keepSpace, timeout, db, entryUrl, advParams, filters, sort, pageNum, limit },
+    );
+  } else if (cmd === "detail") {
+    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
+    if (urls.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
+    const delay = Number(opts.delay || 1800);
+    result = runPkulaw(
+      String.raw`
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        const items = [];
+        let stoppedForAuth = null;
+        for (let i = 0; i < PAYLOAD.urls.length; i++) {
+          const u = PAYLOAD.urls[i];
+          if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
+          await page.goto(u, { timeout: PAYLOAD.timeout });
+          await page.waitForTimeout(2000);
+          const auth = await detectAuthAndCaptcha(page);
+          if (!auth.loggedIn || auth.captchaRequired) {
+            stoppedForAuth = { index: i, url: u, ...auth };
+            await task.handOff();
+            break;
+          }
+          const doc = await page.evaluate(() => {
+            const title = document.querySelector('h2.title, .title-box h2, .article-title, h1')?.innerText?.trim() || document.title;
+            const fields = [...document.querySelectorAll('.fields ul li, .base-info li, .info-list li')].map(li => li.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean);
+            const fullText = (document.querySelector('#divFullText, .fulltext, .article-content, .content-box')?.innerText || "").trim();
+            const lines = fullText.split(/\n+/).map(s => s.trim()).filter(Boolean);
+            const courtViewIdx = lines.findIndex(l => /^(本院认为|本院再审认为|本院经审查认为|经审查，本院认为|本院经审理认为)/.test(l));
+            const holdingIdx = lines.findIndex((l, idx) => idx >= (courtViewIdx >= 0 ? courtViewIdx : 0) && /(判决如下|裁定如下|决定如下|调解协议如下)/.test(l));
+            const courtView = courtViewIdx >= 0 ? lines.slice(courtViewIdx, holdingIdx > courtViewIdx ? holdingIdx : Math.min(lines.length, courtViewIdx + 12)).join("\n") : null;
+            const holding = holdingIdx >= 0 ? lines.slice(holdingIdx, Math.min(lines.length, holdingIdx + 12)).join("\n") : null;
+            const hasEditorial = /【裁判要旨】|【评析】|【案例评析】|【法宝评析】|编者按/.test(fullText.slice(0, 1500));
+            const fbCodeMatch = document.body.innerText.match(/CLI\.[A-Z]+\.\d+/);
+            return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0] : null, hasEditorial, fields, fullTextLength: fullText.length, courtView, holding, fullText };
+          });
+          items.push(doc);
+        }
+        if (!stoppedForAuth && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        emitResult({
+          ok: !stoppedForAuth,
+          spaceId: task.spaceId,
+          spaceKept: PAYLOAD.keepSpace || !!stoppedForAuth,
+          actionRequired: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN") : undefined,
+          message: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "抓取详情时触发人机验证，已移交控制权，请用户手动完成后继续。" : "登录态失效，已移交控制权，请用户手动登录后继续。") : undefined,
+          count: items.length,
+          stoppedForAuth,
+          items,
+        });
+      `,
+      { spaceId, keepSpace, timeout, urls, delay },
+    );
+  } else if (cmd === "download") {
+    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
+    if (urls.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");
+    const format = (opts.format || "word").toLowerCase();
+    const formatMap = { word: "#tool-word", wps: "#tool-wps", pdf: "#tool-pdf", txt: "#tool-txt", html: "#tool-hyper", pure: "#tool-pure" };
+    const radioSel = formatMap[format];
+    if (!radioSel) throw new Error(`不支持的下载格式: ${format}（支持 word|wps|pdf|txt|html|pure）`);
+    const keepFields = parseBool(opts["keep-fields"], true);
+    const keepRelated = parseBool(opts["keep-related"], false);
+    const outDir = opts["out-dir"] ? path.resolve(opts["out-dir"]) : null;
+    const outFile = opts.out ? path.resolve(opts.out) : null;
+    if (!outDir && !outFile) throw new Error("download 命令需要指定 --out-dir <绝对目录> 或 --out <单文件绝对路径>");
+    if (urls.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录> 而非 --out");
+    const delay = Number(opts.delay || 2500);
+
+    result = runPkulaw(
+      String.raw`
+        const fsMod = await import("node:fs/promises");
+        const pathMod = await import("node:path");
+        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        const downloaded = [];
+        let stoppedForAuth = null;
+        for (let i = 0; i < PAYLOAD.urls.length; i++) {
+          const u = PAYLOAD.urls[i];
+          if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
+          await page.goto(u, { timeout: PAYLOAD.timeout });
+          await page.waitForTimeout(2200);
+          const auth = await detectAuthAndCaptcha(page);
+          if (!auth.loggedIn || auth.captchaRequired) {
+            stoppedForAuth = { index: i, url: u, ...auth };
+            await task.handOff();
+            break;
+          }
+          const prepared = await page.evaluate(({ radioSel, keepFields, keepRelated }) => {
+            const dc = document.querySelector('.fullDownload .down-content');
+            const radio = document.querySelector(radioSel);
+            const btn = document.querySelector('#linkDownload');
+            if (!dc || !radio || !btn) return { ok: false, reason: "未找到北大法宝官方下载面板（可能无下载权限或页面未完整加载）" };
+            dc.style.display = 'block';
+            radio.checked = true;
+            radio.dispatchEvent(new Event('change', { bubbles: true }));
+            const kf = document.querySelector('#cbkKeepFields');
+            if (kf && kf.checked !== keepFields) { kf.checked = keepFields; kf.dispatchEvent(new Event('change', { bubbles: true })); }
+            const kr = document.querySelector('#cbkKeepRelatedFile');
+            if (kr && kr.checked !== keepRelated) { kr.checked = keepRelated; kr.dispatchEvent(new Event('change', { bubbles: true })); }
+            return { ok: true };
+          }, { radioSel: PAYLOAD.radioSel, keepFields: PAYLOAD.keepFields, keepRelated: PAYLOAD.keepRelated });
+          if (!prepared.ok) { downloaded.push({ url: u, ok: false, error: prepared.reason }); continue; }
+
+          const dlPromise = page.waitForEvent("download", { timeout: 25000 }).catch(e => ({ __err: e.message }));
+          await page.click("#linkDownload", { label: "confirm pkulaw download" });
+          const dl = await dlPromise;
+          if (!dl || dl.__err) {
+            await page.waitForTimeout(1200);
+            const afterAuth = await detectAuthAndCaptcha(page);
+            const notice = await page.evaluate(() => [...document.querySelectorAll('.layui-layer-content, .el-message__content, .el-message-box__message, .modal-body')].filter(el => el.offsetParent !== null).map(el => el.innerText.trim()).join(" | "));
+            downloaded.push({ url: u, ok: false, error: dl?.__err || "未捕获下载事件", notice: notice || null, captchaRequired: afterAuth.captchaRequired });
+            if (afterAuth.captchaRequired) { stoppedForAuth = { index: i, url: u, ...afterAuth }; await task.handOff(); break; }
+            continue;
+          }
+          const suggested = dl.suggestedFilename() || ("pkulaw_" + (i + 1) + "." + PAYLOAD.format);
+          const safeName = sanitizeFilenameForCrossPlatform(suggested, PAYLOAD.outDir, PAYLOAD.format);
+          const savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          await fsMod.mkdir(pathMod.dirname(savePath), { recursive: true });
+          await dl.saveAs(savePath);
+          const st = await fsMod.stat(savePath);
+          downloaded.push({ url: u, ok: true, format: PAYLOAD.format, suggestedFilename: suggested, savedPath: savePath, sizeBytes: st.size });
+        }
+        if (!stoppedForAuth && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        emitResult({
+          ok: !stoppedForAuth && downloaded.every(d => d.ok),
+          spaceId: task.spaceId,
+          spaceKept: PAYLOAD.keepSpace || !!stoppedForAuth,
+          actionRequired: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN") : undefined,
+          message: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "下载文档时触发人机验证，已移交控制权，请用户手动完成后继续。" : "登录态失效，已移交控制权，请用户手动登录后继续。") : undefined,
+          downloaded,
+          stoppedForAuth,
+        });
+      `,
+      { spaceId, keepSpace, timeout, urls, format, radioSel, keepFields, keepRelated, outDir, outFile, delay },
+    );
+  } else {
+    throw new Error(`未知命令: ${cmd}（运行 --help 查看帮助）`);
+  }
+
+  if (opts.out && cmd !== "download") {
+    const outPath = path.resolve(opts.out);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify(result, null, 2), "utf8");
+  }
+  console.log(JSON.stringify(result, null, 2));
+  if (!result?.ok) process.exitCode = 1;
+}
+
+main().catch((err) => {
+  console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
+  process.exit(1);
+});

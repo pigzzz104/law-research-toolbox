@@ -1,0 +1,13 @@
+{
+  "name": "law-research-toolbox",
+  "description": "统一跨平台法学研究与论文写作工具箱：集成 CNKI 中国知网文献检索、北大法宝司法案例与法律法规检索及 10-Agent 法学论文写作编排体系（基于 ego lite 浏览器自动化）。",
+  "author": {
+    "name": "pigzzz104",
+    "url": "https://github.com/pigzzz104"
+  },
+  "homepage": "https://github.com/pigzzz104/law-research-toolbox",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pigzzz104/law-research-toolbox.git"
+  }
+}
