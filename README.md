@@ -27,7 +27,10 @@
 ### 2. 强烈推荐选配：`zotero-mcp`（文献一键入库与 PDF 挂接）
 本插件**未**在 `mcp_config.json` 中强绑 `zotero-mcp`，以免未安装 `uv` / Zotero 的用户启动报错或与已有全局 `zotero` MCP 撞名。强烈推荐法学研究者选配：
 
-1. 安装 **Zotero 7** 并在 **设置 → 高级** 勾选“允许此计算机上的其他应用程序与 Zotero 通信”；
+1. **手动开启 Zotero 本地 API（必需步骤）**：安装 **Zotero 7+**，打开 **设置（Settings）→ 高级（Advanced）**，手动勾选 **“允许此计算机上的其他应用程序与 Zotero 通讯”**（勾选后下方会显示 `可用于 http://localhost:23119/api/`）；首次执行写入操作时，在 Zotero 弹出的授权框中点击 **“始终允许（Always Allow）”** 保存本地写入授权：
+
+   ![Zotero 本地 API 设置开关](./skills/law-paper-writing/references/images/zotero-local-api-setting.png)
+
 2. 运行 `uv tool install zotero-mcp`；
 3. 在 Agent 的全局 `mcp_config.json` 中添加：
    ```json
@@ -42,7 +45,7 @@
      }
    }
    ```
-- 配置后，`cnki-search`、`pkulaw-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_update_item` / `zotero_attach_file` 入库论文、案例、法规及官方原件；
+- 配置后，调用 `zotero` MCP 前会自动执行 `ensure-zotero` 检查运行态（未运行时后台自动启动 Zotero），随后 `cnki-search`、`pkulaw-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_update_item` / `zotero_attach_file` 入库论文、案例、法规及官方原件；
 - 未配置时，自动通过 `cnki.mjs cite --ris refs.ris` 生成标准 `.ris`/`.bib` 书目文件，零报错兜底。详细步骤见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
 
 ---

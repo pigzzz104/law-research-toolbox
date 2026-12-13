@@ -8,8 +8,14 @@
 
 ## 一、前置准备
 
-1. 安装桌面端 **Zotero 7**（<https://www.zotero.org/>）并保持运行。
-2. 在 Zotero 7 中开启本地 API：**设置（Settings）→ 高级（Advanced）→ 勾选“允许此计算机上的其他应用程序与 Zotero 通信”**。
+1. 安装桌面端 **Zotero 7+**（<https://www.zotero.org/>）。
+2. **手动开启本地 API（必需步骤，不可跳过）**：
+   - 打开 Zotero 桌面端：**设置（Settings）→ 高级（Advanced）**；
+   - 手动勾选 **「允许此计算机上的其他应用程序与 Zotero 通讯」**（勾选后下方会显示 `可用于 http://localhost:23119/api/`）；
+   - 首次通过 `zotero-mcp` 执行写入时，Zotero 会弹出本地写入授权提示框，请点击 **「始终允许（Always Allow）」**（授权后设置界面中会出现「清除写入授权」按钮）。
+
+   ![Zotero 本地 API 设置开关](./images/zotero-local-api-setting.png)
+
 3. 安装 Python 包管理器 **`uv`**（macOS / Windows 通用，<https://docs.astral.sh/uv/>）：
    - macOS：`brew install uv` 或 `curl -LsSf https://astral.sh/uv/install.sh | sh`
    - Windows（PowerShell）：`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`

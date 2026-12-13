@@ -268,8 +268,8 @@ export function resolveZoteroMcpStatus() {
     zoteroDesktopInstalled: desktop.found,
     zoteroDesktopPath: desktop.appPath,
     recommendation: zoteroBin.found
-      ? "已检测到 zotero-mcp，推荐在 MCP 配置中启用（ZOTERO_LOCAL=true），调用前运行 `ensure-zotero` 自动确保 Zotero 后台就绪。"
-      : "未检测到 zotero-mcp（可选增强）。未安装时将自动导出标准 .ris/.bib 书目文件；如需一键入库 Zotero，建议运行 `uv tool install zotero-mcp` 并配置本地 Zotero MCP。",
+      ? "已检测到 zotero-mcp，推荐在 MCP 配置中启用（ZOTERO_LOCAL=true），并确认已在 Zotero 设置 → 高级中手动勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）；调用前运行 `ensure-zotero` 自动确保 Zotero 后台就绪。"
+      : "未检测到 zotero-mcp（可选增强）。未安装时将自动导出标准 .ris/.bib 书目文件；如需一键入库 Zotero，请先在 Zotero 设置 → 高级中手动勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/），再运行 `uv tool install zotero-mcp` 并配置本地 Zotero MCP（首次写入时在 Zotero 弹窗点「始终允许」）。",
   };
 }
 
@@ -370,7 +370,7 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
       appPath: desktop.appPath,
       waitedMs: 0,
       actionRequired: "ENABLE_ZOTERO_LOCAL_API",
-      message: `Zotero 已在运行，但本地 API 不可访问（HTTP ${initial.apiStatus ?? "ERR"}）。请在 Zotero 7 设置 → 高级中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。`,
+      message: `Zotero 已在运行，但本地 API 不可访问（HTTP ${initial.apiStatus ?? "ERR"}）。请手动打开 Zotero 设置 → 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）。`,
     };
   }
   if (!autoStart) {
@@ -494,7 +494,7 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
           appPath: desktop.appPath,
           waitedMs: Date.now() - startTime,
           actionRequired: "ENABLE_ZOTERO_LOCAL_API",
-          message: "Zotero 已在后台启动，但本地 API 返回 403。请在 Zotero 7 设置 → 高级中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。",
+          message: "Zotero 已在后台启动，但本地 API 返回 403。请手动打开 Zotero 设置 → 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）。",
         };
       }
     }
