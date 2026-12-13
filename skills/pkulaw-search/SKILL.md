@@ -56,6 +56,10 @@ node "<skill-dir>/scripts/pkulaw.mjs" download --space-id 16 --keep-space --url 
 node "<skill-dir>/scripts/pkulaw.mjs" close --space-id 16
 ```
 
+## Zotero 联动（已配置 `zotero` MCP 时可选）
+
+- `detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`）：先调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case`/`statute` 条目，再调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（`caseName`/`court`/`dateDecided` 或 `nameOfAct`/`dateEnacted`），最后用 `zotero_attach_file` 挂载下载好的官方 `.doc`/`.pdf`/`.txt` 原件。
+
 ## 深入参考文档
 
 - **前置依赖 `ego lite` 安装与排障指南（macOS / Windows）**：阅读 [references/setup-ego-lite.md](./references/setup-ego-lite.md)

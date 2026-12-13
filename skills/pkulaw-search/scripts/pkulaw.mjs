@@ -67,6 +67,104 @@ detail / download 选项:
   --out <file>         单篇下载保存的完整绝对路径
 `;
 
+function parsePkulawFieldsMap(fields = []) {
+  const map = {};
+  for (const line of fields) {
+    const m = String(line || "").match(/^([^：:]+)[：:]\s*(.+)$/);
+    if (!m) continue;
+    const key = m[1].replace(/\s+/g, "").trim();
+    const val = m[2].replace(/\s+/g, " ").trim();
+    if (key && val) map[key] = val;
+  }
+  return map;
+}
+
+function parseDateParts(rawDate) {
+  const m = String(rawDate || "").match(/(\d{4})[.\-/年](\d{1,2})?(?:[.\-/月](\d{1,2}))?/);
+  if (!m) return { iso: null, dateParts: null };
+  const y = Number(m[1]);
+  const mo = m[2] ? Number(m[2]) : null;
+  const d = m[3] ? Number(m[3]) : null;
+  const parts = [y];
+  if (mo) parts.push(mo);
+  if (mo && d) parts.push(d);
+  const iso = mo && d
+    ? `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`
+    : mo
+      ? `${y}-${String(mo).padStart(2, "0")}`
+      : String(y);
+  return { iso, dateParts: [parts] };
+}
+
+function stripUndefined(obj) {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+}
+
+function buildPkulawZoteroPayload(doc) {
+  const fmap = parsePkulawFieldsMap(doc.fields || []);
+  const isLaw = /\/chl\//i.test(doc.url || "") || /^CLI\.\d+\./i.test(doc.fbCode || "");
+  if (isLaw) {
+    const authority = fmap["制定机关"] || fmap["发布部门"] || undefined;
+    const number = fmap["发文字号"] || undefined;
+    const { iso: enactedIso, dateParts } = parseDateParts(fmap["公布日期"] || fmap["发布日期"]);
+    const noteLines = [
+      doc.fbCode ? `法宝引证码: ${doc.fbCode}` : null,
+      fmap["施行日期"] ? `施行日期: ${fmap["施行日期"]}` : null,
+      fmap["时效性"] ? `时效性: ${fmap["时效性"]}` : null,
+      fmap["效力位阶"] ? `效力位阶: ${fmap["效力位阶"]}` : null,
+    ].filter(Boolean);
+    const tags = [...new Set(["北大法宝", fmap["效力位阶"], fmap["时效性"], fmap["法规类别"]].filter(Boolean))];
+    return {
+      cslJson: stripUndefined({
+        type: "legislation",
+        title: doc.title,
+        authority,
+        number,
+        issued: dateParts ? { "date-parts": dateParts } : undefined,
+        note: noteLines.join("\n") || undefined,
+        URL: doc.url,
+        language: "zh-CN",
+      }),
+      updateFields: stripUndefined({
+        nameOfAct: doc.title,
+        dateEnacted: enactedIso,
+      }),
+      tags,
+    };
+  }
+  const court = fmap["审理法院"] || undefined;
+  const caseNo = fmap["案号"] || undefined;
+  const { iso: decidedIso, dateParts } = parseDateParts(fmap["审结日期"] || fmap["裁判日期"]);
+  const rawCause = (fmap["案由"] || "").replace(/案由释义$/g, "").replace(/注(?=>|\s|$)/g, "").trim();
+  const leafCause = rawCause ? rawCause.split(">").map((s) => s.trim()).filter(Boolean).pop() : undefined;
+  const noteLines = [
+    doc.fbCode ? `法宝引证码: ${doc.fbCode}` : null,
+    fmap["文书类型"] ? `文书类型: ${fmap["文书类型"]}` : null,
+    fmap["审理程序"] ? `审理程序: ${fmap["审理程序"]}` : null,
+    fmap["结果类型"] ? `结果类型: ${fmap["结果类型"]}` : null,
+    fmap["参照级别"] ? `参照级别: ${fmap["参照级别"]}` : null,
+  ].filter(Boolean);
+  const tags = [...new Set(["北大法宝", leafCause, fmap["案件类型"], fmap["参照级别"]].filter(Boolean))];
+  return {
+    cslJson: stripUndefined({
+      type: "legal_case",
+      title: doc.title,
+      authority: court,
+      number: caseNo,
+      issued: dateParts ? { "date-parts": dateParts } : undefined,
+      note: noteLines.join("\n") || undefined,
+      URL: doc.url,
+      language: "zh-CN",
+    }),
+    updateFields: stripUndefined({
+      caseName: doc.title,
+      court,
+      dateDecided: decidedIso,
+    }),
+    tags,
+  };
+}
+
 function parseFilters(rawFilters) {
   return rawFilters.map((f) => {
     const idx = f.indexOf("=");
@@ -712,7 +810,14 @@ async function main() {
             break;
           }
           const doc = await page.evaluate(() => {
-            const title = document.querySelector('h2.title, .title-box h2, .article-title, h1')?.innerText?.trim() || document.title;
+            const titleEl = document.querySelector('h2.title, .title-box h2, .article-title, h1');
+            let title = document.title;
+            if (titleEl) {
+              const clonedTitle = titleEl.cloneNode(true);
+              clonedTitle.querySelectorAll('a, button, .btnAudio, .voice').forEach(el => el.remove());
+              const cleaned = (clonedTitle.textContent || "").replace(/\s+/g, ' ').trim();
+              if (cleaned) title = cleaned;
+            }
             const fields = [...document.querySelectorAll('.fields ul li, .base-info li, .info-list li')].map(li => li.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean);
             const fullTextEl = ['#divFullText', '.fulltext', '.article-content', '.content-box']
               .flatMap(sel => [...document.querySelectorAll(sel)])
@@ -725,8 +830,8 @@ async function main() {
             const courtView = courtViewIdx >= 0 ? lines.slice(courtViewIdx, holdingIdx > courtViewIdx ? holdingIdx : Math.min(lines.length, courtViewIdx + 12)).join("\n") : null;
             const holding = holdingIdx >= 0 ? lines.slice(holdingIdx, Math.min(lines.length, holdingIdx + 12)).join("\n") : null;
             const hasEditorial = /【裁判要旨】|【评析】|【案例评析】|【法宝评析】|编者按/.test(fullText.slice(0, 1500));
-            const fbCodeMatch = (document.body?.innerText || "").match(/CLI\.[A-Z]+\.\d+/);
-            return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0] : null, hasEditorial, fields, fullTextLength: fullText.length, courtView, holding, fullText };
+            const fbCodeMatch = (document.body?.innerText || "").match(/CLI\.[A-Z0-9]+\.\d+/i);
+            return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0].toUpperCase() : null, hasEditorial, fields, fullTextLength: fullText.length, courtView, holding, fullText };
           });
           items.push(doc);
         }
@@ -744,6 +849,12 @@ async function main() {
       `,
       { spaceId, keepSpace, timeout, urls, delay },
     );
+    if (result?.ok && Array.isArray(result.items)) {
+      result.items = result.items.map((doc) => ({
+        ...doc,
+        zoteroPayload: buildPkulawZoteroPayload(doc),
+      }));
+    }
   } else if (cmd === "download") {
     const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
     if (urls.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");

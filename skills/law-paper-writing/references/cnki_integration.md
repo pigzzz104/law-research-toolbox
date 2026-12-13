@@ -13,7 +13,7 @@
 | 环境与 `zotero-mcp` 检查 | `node "<cnki-dir>/scripts/cnki.mjs" doctor` | Node、`ego-browser` 与 `zotero-mcp` 状态 |
 | 登录/机构态核验 | `node "<cnki-dir>/scripts/cnki.mjs" login-check --keep-space` | 高校机构名或个人账号，未登录自动移交手动登录 |
 | 核心法学文献检索 | `node "<cnki-dir>/scripts/cnki.mjs" search --space-id <ID> --keep-space --type journal --q "<词>" --field TKA --source CSSCI --clsci --year-from 2021 --sort cite-desc --limit 15 --out "<abs>/search.json"` | 带 `isClsci` 标记的结构化文献列表 |
-| 提取详情与去 DOI 引文 | `node "<cnki-dir>/scripts/cnki.mjs" detail --space-id <ID> --keep-space --urls-file "<abs>/search.json" --out "<abs>/detail.json"` | 摘要、关键词、单位、基金、`citationGbt`、`citationLaw`、`zoteroItem` |
+| 提取详情与去 DOI 引文 | `node "<cnki-dir>/scripts/cnki.mjs" detail --space-id <ID> --keep-space --urls-file "<abs>/search.json" --out "<abs>/detail.json"` | 摘要、关键词、单位、基金、`citationGbt`、`citationLaw`、`cslJson` |
 | 离线导出书目与核验清单 | `node "<cnki-dir>/scripts/cnki.mjs" cite --in "<abs>/detail.json" --ris "<abs>/refs.ris" --bib "<abs>/refs.bib" --md "<abs>/refs.md"` | 标准 `.ris` / `.bib` + GB/T 7714（去 DOI）+ 法学脚注清单 |
 | 目标期刊影响因子与目录 | `node "<cnki-dir>/scripts/cnki.mjs" journal --space-id <ID> --keep-space --name "法学研究" --limit 15` | 复合/综合影响因子、收录等级、最新栏目与文章目录 |
 | 下载官方 PDF（自动验头） | `node "<cnki-dir>/scripts/cnki.mjs" download --space-id <ID> --keep-space --url "<URL>" --format pdf --out-dir "<abs>/pdfs"` | 校验 `%PDF-` 文件头后的有效 PDF 文件 |
@@ -51,8 +51,8 @@
 ## 四、Zotero 双轨联动规范（替代旧硬编码脚本）
 
 1. **轨道一：已配置 `zotero` MCP（推荐）**
-   - 直接读取 `detail.json` 中每条文献的 `zoteroItem` 字段，调用 `zotero_add_item` 写入目标文库/分类；
-   - 若已通过 `cnki.mjs download` 下载验真后的 PDF，调用 `zotero_attach_file` 将 PDF 挂载至对应条目。
+   - 直接读取 `detail.json` 中每条文献的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 写入目标文库/分类（或用 `source_type="bibtex"` 批量导入 `refs.bib`）；
+   - 若已通过 `cnki.mjs download` 下载验真后的 PDF，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 将 PDF 挂载至对应条目。
    - 安装与配置指引见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。
 2. **轨道二：通用零依赖兜底（未装 Zotero MCP）**
    - 调用 `cnki.mjs cite --in detail.json --ris refs.ris --bib refs.bib`，生成标准 `.ris` 与 `.bib` 文件；

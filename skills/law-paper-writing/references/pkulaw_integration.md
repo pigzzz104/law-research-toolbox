@@ -49,3 +49,12 @@
 2. **双引号原文 100% 逐字核对**：直接引述判决原文不得增删改字，删节处规范使用省略号。
 3. **不漏看裁判结果与后续审级**：核查是否存在二审改判或再审推翻一审观点的情形，避免误引已被撤销的裁判理由。
 4. **环境未就绪优雅降级**：若用户未安装 `ego lite`（`doctor` 返回 `INSTALL_EGO_LITE`）或无北大法宝账号权限，如实说明并标注 `[需用户核实]`，不阻断论文写作主流程。
+
+---
+
+## 三、Zotero 入库联动（已配置 `zotero` MCP 时可选）
+
+`pkulaw.mjs detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`），可按以下三步直接归档到本地 Zotero：
+1. 调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case` 或 `statute` 条目；
+2. 紧接调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（案例：`caseName`/`court`/`dateDecided`；法规：`nameOfAct`/`dateEnacted`）；
+3. 若已通过 `pkulaw.mjs download` 下载官方 `.doc`/`.pdf`/`.txt` 原件，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载附件。详见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。

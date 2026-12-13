@@ -37,7 +37,7 @@ description: Use when searching Chinese academic papers, law journal articles, o
 
 ## Zotero 联动策略
 
-- **已配置 `zotero` MCP 时**：直接读取 `detail` 返回的 `zoteroItem` 字段（含 `itemType`、`title`、`creators`、`publicationTitle`、`date`、`volume`、`issue`、`pages`、`abstractNote`、`tags`、`url`），调用 `zotero_add_item` 入库，并用 `zotero_attach_file` 挂载已下载 PDF。
+- **已配置 `zotero` MCP 时**：直接读取 `detail` 返回的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 入库，并用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载已下载 PDF（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。
 - **未配置 `zotero` MCP 时**：运行 `cite --in detail.json --ris refs.ris` 导出标准 `.ris` 文件，用户双击即可导入 Zotero / EndNote / NoteExpress。
 
 ## 深入参考文档

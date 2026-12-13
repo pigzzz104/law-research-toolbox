@@ -42,7 +42,7 @@
      }
    }
    ```
-- 配置后，`cnki-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_attach_file` 入库文献与 PDF；
+- 配置后，`cnki-search`、`pkulaw-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_update_item` / `zotero_attach_file` 入库论文、案例、法规及官方原件；
 - 未配置时，自动通过 `cnki.mjs cite --ris refs.ris` 生成标准 `.ris`/`.bib` 书目文件，零报错兜底。详细步骤见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
 
 ---

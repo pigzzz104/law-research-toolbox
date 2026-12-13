@@ -156,9 +156,11 @@ function buildCitationsForItem(item, index = 1) {
 
   let gbt = "";
   let lawFootnote = "";
+  const degree = isThesis
+    ? (/博士/.test((item.dbType || "") + " " + (item.docType || "")) ? "博士学位论文" : "硕士学位论文")
+    : "";
+  const school = isThesis ? (journal || (item.orgs?.[0] || "")) : "";
   if (isThesis) {
-    const degree = /博士/.test((item.dbType || "") + " " + (item.docType || "")) ? "博士学位论文" : "硕士学位论文";
-    const school = journal || (item.orgs?.[0] || "");
     gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title}[D]. ${school}, ${year}.`;
     lawFootnote = `${formatAuthorsForLaw(authors)}：《${title}》，${school}${year}年${degree}。`;
   } else {
@@ -169,16 +171,36 @@ function buildCitationsForItem(item, index = 1) {
     lawFootnote = `${formatAuthorsForLaw(authors)}：《${title}》，《${journal}》${year}年${issue ? "第" + issue + "期" : ""}${firstPage ? "，第" + firstPage + "页" : ""}。`;
   }
 
+  const yearNum = year && /^\d{4}/.test(String(year)) ? Number(String(year).slice(0, 4)) : null;
+  const cslJson = Object.fromEntries(
+    Object.entries({
+      type: isThesis ? "thesis" : "article-journal",
+      title,
+      author: authors.length > 0 ? authors.map((a) => ({ literal: a })) : undefined,
+      "container-title": isThesis ? undefined : (journal || undefined),
+      publisher: isThesis ? (school || undefined) : undefined,
+      genre: isThesis ? degree : undefined,
+      issued: yearNum ? { "date-parts": [[yearNum]] } : undefined,
+      volume: volume || undefined,
+      issue: issue || undefined,
+      page: pages || undefined,
+      abstract: item.abstract || undefined,
+      URL: item.url || item.href || undefined,
+      language: "zh-CN",
+    }).filter(([, v]) => v !== undefined && v !== null && v !== ""),
+  );
+
   return {
     citationGbt: stripDoi(gbt),
     citationLaw: stripDoi(lawFootnote),
     parsedMeta: { journal, year, volume, issue, pages },
+    cslJson,
     zoteroItem: {
       itemType: isThesis ? "thesis" : "journalArticle",
       title,
       creators: authors.map((a) => ({ creatorType: "author", name: a })),
       publicationTitle: isThesis ? undefined : journal,
-      university: isThesis ? journal : undefined,
+      university: isThesis ? school : undefined,
       date: year,
       volume: volume || undefined,
       issue: issue || undefined,

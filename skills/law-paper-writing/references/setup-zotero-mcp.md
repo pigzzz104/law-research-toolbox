@@ -58,9 +58,15 @@ uv tool install zotero-mcp
 
 ---
 
-## 四、工具箱联动效果
+## 四、工具箱联动效果（实测标准调用链）
 
-启用后，在执行 `law-paper-writing` 文献综述或 `cnki-search` 检索任务时：
-1. `cnki.mjs detail` 返回的每篇文献自带 `zoteroItem` 字段；
-2. Agent 自动调用 `zotero_add_item` 将论文写入指定集合，并在下载 PDF 后调用 `zotero_attach_file` 挂载原文；
-3. 撰写论文时 Agent 还可直接通过 `zotero_search_items` / `zotero_get_annotations` 读取你已精读标亮过的文献批注。
+启用后，Agent 可直接将 **CNKI 学术论文** 与 **北大法宝案例/法规** 连同官方原件一键写入本地 Zotero 文库：
+
+1. **CNKI 学术论文入库**（`cnki.mjs detail` 自带标准 `cslJson` 字段）：
+   - 调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", collections=[...], tags=item.keywords, attach_mode="none")` 写入完整元数据（含中文作者、期刊/学校、卷期页码、摘要与 URL）；
+   - 下载并验真 PDF 后，调用 `zotero_attach_file(item_key, file_path="<PDF绝对路径>", link_mode="import")` 挂载原文（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。
+2. **北大法宝案例 / 法规入库**（`pkulaw.mjs detail` 自带 `zoteroPayload` 字段）：
+   - 先调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", collections=[...], tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case` 或 `statute` 条目；
+   - 紧接调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐 `zotero-mcp` 在法律类型下未自动映射的原生字段（案例：`caseName`/`court`/`dateDecided`；法规：`nameOfAct`/`dateEnacted`）；
+   - 下载官方 `.doc`/`.pdf`/`.txt` 原件后，调用 `zotero_attach_file(item_key, file_path="<原件绝对路径>", link_mode="import")` 挂载附件。
+3. **写作期批注复用**：撰写论文时 Agent 可直接通过 `zotero_search_items` / `zotero_get_annotations` 读取你已精读标亮过的文献与批注。
