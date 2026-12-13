@@ -2,10 +2,13 @@
  * 跨平台 ego-browser (ego lite) 共享运行时底座（零 npm 依赖，Node.js >= 18）。
  *
  * 实证设计要点：
- * - Windows CVE-2024-27980 适配：精确区分 .exe (shell: false) 与 .cmd/.bat (shell: true)。
+ * - Windows CVE-2024-27980 & Node 24 适配：.exe 直接 shell:false 调用；.cmd/.bat 通过 cmd.exe /d /s /c 严格引号包裹调用，避免含空格路径断裂及 DEP0190 警告。
+ * - Windows PATH 兜底探测：自动探测 %USERPROFILE%\.local\share\ego\active_version_dir 等默认安装目录，安装后未重启终端亦可就绪。
+ * - Windows PowerShell 编码兼容：智能读取 UTF-8、UTF-8 BOM 及 UTF-16 LE/BE BOM 文件（兼容 PowerShell 5.1 重定向与 Set-Content）。
  * - 纯 ASCII 往返通道：输入脚本与输出 JSON 均将非 ASCII 字符转为 \uXXXX，免疫 Windows CP936/CP437 乱码。
+ * - DOM 就绪等待（waitForDomReady）：防止 ego-browser page.goto 在 readyState=loading 且 document.body=null 时提前返回导致脚本崩溃。
  * - 腾讯滑块真实可见性过滤：排除 y=-1000000 / opacity=0 的预加载隐藏容器（PKULaw 与 CNKI 通用）。
- * - 跨平台文件名与 Windows MAX_PATH (260 字符) 防溢出保护。
+ * - 跨平台文件名与 Windows 保留设备名 / MAX_PATH (260 字符) 严格防溢出保护。
  */
 
 import { spawnSync } from "node:child_process";
@@ -21,6 +24,29 @@ export function toAsciiEscaped(str) {
   });
 }
 
+/**
+ * 智能读取文本文件：自动识别并剥离 UTF-8 BOM、UTF-16 LE BOM、UTF-16 BE BOM
+ * （兼容 Windows PowerShell 5.1 的 `>` 重定向与 `Out-File -Encoding utf8`）。
+ */
+export function readTextFileSmart(filePath) {
+  const buf = fs.readFileSync(path.resolve(filePath));
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString("utf16le");
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString("utf8");
+  }
+  return buf.toString("utf8").replace(/^\uFEFF/, "");
+}
+
 export function parseBool(v, defaultVal) {
   if (v === undefined) return defaultVal;
   if (typeof v === "boolean") return v;
@@ -28,6 +54,15 @@ export function parseBool(v, defaultVal) {
   if (["true", "1", "yes", "y"].includes(s)) return true;
   if (["false", "0", "no", "n"].includes(s)) return false;
   return defaultVal;
+}
+
+export function parseIntOpt(v, defaultVal, flagName) {
+  if (v === undefined || v === null || v === "") return defaultVal;
+  const n = Number(v);
+  if (!Number.isFinite(n) || !Number.isInteger(n)) {
+    throw new Error(`选项 --${flagName} 需要整数值，收到: ${v}`);
+  }
+  return n;
 }
 
 export function parseCliArgs(argv, usage, { multiFlags = [], boolFlags = ["keep-space", "help"] } = {}) {
@@ -81,7 +116,7 @@ export function parseCliArgs(argv, usage, { multiFlags = [], boolFlags = ["keep-
 export function loadUrlsFromOpts(urls = [], urlsFile = null) {
   const list = [...urls];
   if (urlsFile) {
-    const raw = fs.readFileSync(path.resolve(urlsFile), "utf8").trim();
+    const raw = readTextFileSmart(urlsFile).trim();
     if (raw.startsWith("[") || raw.startsWith("{")) {
       const parsed = JSON.parse(raw);
       const arr = Array.isArray(parsed) ? parsed : parsed.rows || parsed.items || parsed.urls || [];
@@ -107,7 +142,7 @@ export function getInstallGuidance(platform = process.platform) {
       url: "https://lite.ego.app/",
       steps: [
         "1. 访问 https://lite.ego.app/ 下载并运行 Windows 安装包（如遇 SmartScreen 提示，点“更多信息”→“仍要运行”）。",
-        "2. 打开 ego lite 并完成首次 Onboarding（该步骤会将 ego-browser 注册到系统 PATH）。",
+        "2. 打开 ego lite 并完成首次 Onboarding（该步骤会将 ego-browser 注册到系统 PATH，默认位于 %USERPROFILE%\\.local\\share\\ego\\active_version_dir）。",
         "3. 关闭并重新打开终端/IDE 使新的 PATH 生效，然后在 PowerShell 运行 `Get-Command ego-browser` 或在 cmd 运行 `where ego-browser` 确认就绪。",
       ],
     };
@@ -162,6 +197,23 @@ function findCommandOnSystem(baseName, extraFallbacks = []) {
         return { found: true, binPath: preferred, needsShell: /\.(cmd|bat)$/i.test(preferred) };
       }
     }
+    for (const fb of extraFallbacks) {
+      const fbCandidates = /\.(exe|cmd|bat)$/i.test(fb) ? [fb] : [`${fb}.exe`, `${fb}.cmd`, `${fb}.bat`, fb];
+      for (const full of fbCandidates) {
+        try {
+          if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+            return {
+              found: true,
+              binPath: full,
+              needsShell: /\.(cmd|bat)$/i.test(full),
+              fallbackLocalBin: true,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
     return { found: false, binPath: null, needsShell: false };
   }
 
@@ -188,17 +240,24 @@ function findCommandOnSystem(baseName, extraFallbacks = []) {
 }
 
 export function resolveEgoBrowserBin() {
-  return findCommandOnSystem("ego-browser", [
-    path.join(os.homedir(), ".local", "bin", "ego-browser"),
-  ]);
+  const home = os.homedir();
+  const fallbacks = [
+    path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser"),
+    path.join(home, ".local", "bin", "ego-browser"),
+  ];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    fallbacks.push(path.join(process.env.LOCALAPPDATA, "ego", "active_version_dir", "ego-browser"));
+  }
+  return findCommandOnSystem("ego-browser", fallbacks);
 }
 
 export function resolveZoteroMcpStatus() {
+  const home = os.homedir();
   const zoteroBin = findCommandOnSystem("zotero-mcp", [
-    path.join(os.homedir(), ".local", "bin", "zotero-mcp"),
+    path.join(home, ".local", "bin", "zotero-mcp"),
   ]);
   const uvxBin = findCommandOnSystem("uvx", [
-    path.join(os.homedir(), ".local", "bin", "uvx"),
+    path.join(home, ".local", "bin", "uvx"),
   ]);
   return {
     optional: true,
@@ -211,12 +270,30 @@ export function resolveZoteroMcpStatus() {
   };
 }
 
+function quoteCmdToken(token) {
+  const s = String(token);
+  if (!/[\s"&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 export function execEgoBrowser(binInfo, args, options = {}) {
+  if (binInfo.needsShell && process.platform === "win32") {
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const cmdLine = [quoteCmdToken(binInfo.binPath), ...args.map(quoteCmdToken)].join(" ");
+    return spawnSync(comspec, ["/d", "/s", "/c", `"${cmdLine}"`], {
+      encoding: "utf8",
+      maxBuffer: 20 * 1024 * 1024,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      shell: false,
+      ...options,
+    });
+  }
   return spawnSync(binInfo.binPath, args, {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
     windowsHide: true,
-    shell: binInfo.needsShell,
+    shell: false,
     ...options,
   });
 }
@@ -308,9 +385,10 @@ export function runDoctor(label = "law-research-toolbox") {
  * 在 ego-browser nodejs 进程中执行浏览器脚本，自动注入通用 helpers：
  * - PAYLOAD, MARKER, emitResult(obj)
  * - openSpace(spaceId, defaultName)
- * - closeSpace(spaceId)
+ * - waitForDomReady(page, timeoutMs)
  * - detectVisibleCaptcha(page)
  * - sanitizeFilenameForCrossPlatform(rawName, targetDir, fallbackExt)
+ * - resolveUniqueSavePath(fsMod, pathMod, targetPath)
  */
 export function runEgoScript(jsBody, payload, { extraHelpers = "" } = {}) {
   const binInfo = resolveEgoBrowserBin();
@@ -329,6 +407,7 @@ export function runEgoScript(jsBody, payload, { extraHelpers = "" } = {}) {
   const wrappedRaw = String.raw`
 const PAYLOAD = ${JSON.stringify(payload)};
 const MARKER = ${JSON.stringify(RESULT_MARKER)};
+let __activeTask = null;
 
 function emitResult(obj) {
   const asciiJson = JSON.stringify(obj).replace(/[\u0080-\uffff]/g, (ch) =>
@@ -351,6 +430,7 @@ async function openSpace(spaceId, name) {
   } else {
     task = await taskSpace(Number(spaceId));
   }
+  __activeTask = task;
   const managed = await task.pages();
   let page;
   if (managed.length > 0) {
@@ -366,8 +446,21 @@ async function openSpace(spaceId, name) {
   return { task, page, createdNew: !entry };
 }
 
+async function waitForDomReady(page, timeoutMs = 15000) {
+  const deadline = Date.now() + Math.max(2000, Number(timeoutMs) || 15000);
+  while (Date.now() < deadline) {
+    const ready = await page.evaluate(() => {
+      return document.readyState !== "loading" && !!document.body;
+    }).catch(() => false);
+    if (ready) return true;
+    await page.waitForTimeout(250);
+  }
+  return false;
+}
+
 async function detectVisibleCaptcha(page) {
   return await page.evaluate(() => {
+    if (!document.body) return false;
     function isReallyVisibleOverlay(el) {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -387,29 +480,54 @@ async function detectVisibleCaptcha(page) {
       ),
     ];
     return nodes.some(isReallyVisibleOverlay);
-  });
+  }).catch(() => false);
 }
 
 function sanitizeFilenameForCrossPlatform(rawName, targetDir, fallbackExt) {
   const baseOnly = String(rawName || "").replace(/^.*[\\/]/, "");
   const extMatch = baseOnly.match(/(\.[A-Za-z0-9]{1,8})$/);
-  const ext = extMatch ? extMatch[1] : "." + fallbackExt;
+  const cleanFallback = String(fallbackExt || "bin").replace(/^\.+/, "") || "bin";
+  const ext = extMatch ? extMatch[1] : "." + cleanFallback;
   let stem = extMatch ? baseOnly.slice(0, -ext.length) : baseOnly;
   stem = stem.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\s+/g, " ").trim();
   stem = stem.replace(/[. ]+$/g, "");
   if (!stem) stem = "document";
-  if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(stem)) {
+  if (/^(CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(\.|$)/i.test(stem)) {
     stem = "_" + stem;
   }
   const dirLen = (targetDir || "").length + 1;
-  const maxStemLen = Math.max(24, Math.min(90, 220 - dirLen - ext.length));
+  const maxTotalPath = 248;
+  const maxStemLen = Math.max(8, Math.min(90, maxTotalPath - dirLen - ext.length));
   if (stem.length > maxStemLen) {
     const codeMatch = stem.match(/(\(FBM-[^)]+\))$/);
     const suffix = codeMatch ? codeMatch[1] : "";
-    const headLen = Math.max(12, maxStemLen - suffix.length - 1);
-    stem = stem.slice(0, headLen).replace(/[. ]+$/g, "") + (suffix ? "_" + suffix : "");
+    if (suffix && maxStemLen > suffix.length + 4) {
+      const headLen = maxStemLen - suffix.length - 1;
+      stem = stem.slice(0, headLen).replace(/[. ]+$/g, "") + "_" + suffix;
+    } else {
+      stem = stem.slice(0, maxStemLen).replace(/[. ]+$/g, "");
+    }
   }
+  if (!stem) stem = "doc";
   return stem + ext;
+}
+
+async function resolveUniqueSavePath(fsMod, pathMod, targetPath) {
+  let candidate = targetPath;
+  const dir = pathMod.dirname(targetPath);
+  const ext = pathMod.extname(targetPath);
+  const base = pathMod.basename(targetPath, ext);
+  for (let n = 2; n < 1000; n++) {
+    try {
+      await fsMod.access(candidate);
+      const suffix = "_" + n;
+      const maxBase = Math.max(4, 248 - dir.length - 1 - ext.length - suffix.length);
+      candidate = pathMod.join(dir, base.slice(0, maxBase).replace(/[. ]+$/g, "") + suffix + ext);
+    } catch {
+      return candidate;
+    }
+  }
+  return candidate;
 }
 
 ${extraHelpers}
@@ -417,7 +535,16 @@ ${extraHelpers}
 try {
 ${jsBody}
 } catch (err) {
-  emitResult({ ok: false, error: err?.message || String(err), stack: err?.stack });
+  if (__activeTask && !PAYLOAD.keepSpace) {
+    try { await __activeTask.finish({ keep: [] }); } catch {}
+  }
+  emitResult({
+    ok: false,
+    spaceId: __activeTask?.spaceId,
+    spaceKept: !!(PAYLOAD.keepSpace && __activeTask),
+    error: err?.message || String(err),
+    stack: err?.stack,
+  });
   process.exitCode = 1;
 }
 `;

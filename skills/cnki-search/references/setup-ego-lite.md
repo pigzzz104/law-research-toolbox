@@ -1,6 +1,6 @@
 # 前置依赖 ego lite 安装与排障指南（macOS / Windows）
 
-`pkulaw-search` 通过 `ego-browser` CLI 驱动用户的真实浏览器会话（保留个人账号与高校 CARSI 登录态）。**只需本机安装并初始化 ego lite 桌面应用即可运行，不强制要求额外安装 `ego-browser` Skill。**
+`cnki-search` 通过 `ego-browser` CLI 驱动用户的真实浏览器会话（保留个人账号与高校 CARSI / 校园网机构登录态）。**只需本机安装并初始化 ego lite 桌面应用即可运行，不强制要求额外安装 `ego-browser` Skill。**
 
 官网地址：<https://lite.ego.app/>
 
@@ -11,7 +11,7 @@
 执行技能内置的 `doctor` 命令检查 Node.js 版本、`ego-browser` 路径与管道运行态：
 
 ```text
-node "<skill-dir>/scripts/pkulaw.mjs" doctor
+node "<skill-dir>/scripts/cnki.mjs" doctor
 ```
 
 当返回 `"ok": true` 时，表示环境已完全就绪。
@@ -24,7 +24,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" doctor
 
 1. **下载安装**：前往 <https://lite.ego.app/> 下载 Windows 安装包并运行。
    - 若遇到 **Windows SmartScreen** 拦截弹窗，点击 **“更多信息（More info）”** → **“仍要运行（Run anyway）”**。
-2. **完成首次 Onboarding**：安装后打开 `ego lite`，在图形界面完成首次引导（可按需选择从 Chrome/Edge 导入数据）。该步骤会自动将 `ego-browser` 注册到系统 `PATH`。
+2. **完成首次 Onboarding**：安装后打开 `ego lite`，在图形界面完成首次引导（可按需选择从 Chrome/Edge 导入数据）。该步骤会自动将 `ego-browser` 注册到系统 `PATH`（默认位于 `%USERPROFILE%\.local\share\ego\active_version_dir\ego-browser.exe`，`cnki.mjs` 亦会自动兜底探测该路径）。
 3. **重开终端刷新 PATH**：Windows 环境变量仅对新启动的进程生效，请关闭并重新打开终端 / IDE / Agent 客户端。
 4. **验证命令可用**：
    - PowerShell：
@@ -37,7 +37,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" doctor
      where ego-browser
      ego-browser nodejs -e "console.log('ego-browser ready')"
      ```
-   - 注意：PowerShell 与 `cmd` 不支持 `<<'EOF'` heredoc，请使用 `-e` 或直接通过 `node "<skill-dir>/scripts/pkulaw.mjs" doctor` 验证（脚本通过 Node.js `stdin` 管道与纯 ASCII 编码传输，不依赖 shell heredoc 或终端代码页）。
+   - 注意：PowerShell 与 `cmd` 不支持 `<<'EOF'` heredoc，请使用 `-e` 或直接通过 `node "<skill-dir>/scripts/cnki.mjs" doctor` 验证（脚本通过 Node.js `stdin` 管道与纯 ASCII 编码传输，不依赖 shell heredoc 或终端代码页）。
 
 ---
 
@@ -51,7 +51,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" doctor
    command -v ego-browser
    ego-browser nodejs -e "console.log('ego-browser ready')"
    ```
-   - 若 `command -v ego-browser` 未找到，请将 `~/.local/bin` 加入 `PATH`（`export PATH="$HOME/.local/bin:$PATH"`）；`pkulaw.mjs` 也会自动兜底探测 `~/.local/bin/ego-browser`。
+   - 若 `command -v ego-browser` 未找到，请将 `~/.local/bin` 加入 `PATH`（`export PATH="$HOME/.local/bin:$PATH"`）；`cnki.mjs` 也会自动兜底探测 `~/.local/bin/ego-browser`。
 
 ---
 

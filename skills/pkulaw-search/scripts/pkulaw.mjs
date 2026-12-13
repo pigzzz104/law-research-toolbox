@@ -10,6 +10,7 @@ import {
   loadUrlsFromOpts,
   parseBool,
   parseCliArgs,
+  parseIntOpt,
   runDoctor,
   runEgoScript,
 } from "./ego-runtime.mjs";
@@ -81,7 +82,10 @@ async function detectAuthAndCaptcha(page) {
     const url = location.href;
     const title = document.title;
     const bodyText = (document.body?.innerText || "").slice(0, 1500);
-    const headerScope = document.querySelector('header, .header, .logo-nav, .top-nav, .nav-wrap') || document.body;
+    const headerScope = document.querySelector('header, .header, .logo-nav, .top-nav, .nav-wrap') || document.body || document.documentElement;
+    if (!headerScope) {
+      return { url, title, loggedIn: false, account: null, onLoginPage: /login|passport|carsi|sso/i.test(url) };
+    }
     const loginBtns = [...headerScope.querySelectorAll('a, button, span')].filter(el => {
       const t = (el.innerText || "").trim();
       return /^(登录|立即登录|请登录|登录\/注册)$/.test(t) && el.offsetParent !== null;
@@ -92,11 +96,16 @@ async function detectAuthAndCaptcha(page) {
         if (!t || t.length > 40 || el.offsetParent === null) return false;
         return /^(carsi\d+|fb_|user_|1\d{10}$)/i.test(t) || (el.className?.toString().includes('user-name') && !/登录/.test(t));
       });
-    const hasLogout = [...document.querySelectorAll('a, span, button')].some(el => /^(退出|退出登录)$/.test((el.innerText || "").trim()));
+    let account = userEl ? userEl.innerText.trim() : null;
+    if (!account) {
+      const switchOrgMatch = (headerScope.innerText || "").match(/([^\s\n]{2,20})\s*切换登录个人账号/);
+      if (switchOrgMatch) account = switchOrgMatch[1];
+    }
+    const hasLogout = [...document.querySelectorAll('a, span, button')].some(el => /^(退出|退出登录|切换登录个人账号)$/.test((el.innerText || "").trim()));
     const onLoginPage = /login|passport|carsi|sso/i.test(url) || /用户登录|机构登录/.test(title);
-    const loggedIn = !onLoginPage && (!!userEl || hasLogout || (loginBtns.length === 0 && /pkulaw\.com/.test(url) && !/请先登录/.test(bodyText)));
-    return { url, title, loggedIn, account: userEl ? userEl.innerText.trim() : null, onLoginPage };
-  });
+    const loggedIn = !onLoginPage && (!!account || hasLogout || (loginBtns.length === 0 && /pkulaw\.com/.test(url) && !!document.body && !/请先登录/.test(bodyText)));
+    return { url, title, loggedIn, account, onLoginPage };
+  }).catch(() => ({ url: "", title: "", loggedIn: false, account: null, onLoginPage: false }));
   return { ...info, captchaRequired };
 }
 
@@ -141,10 +150,23 @@ async function applyCaseOrLawFacet(page, dim, value, isAdvanced, db) {
     }, portSel);
     if (hasItems === 0) {
       const foldSel = 'a.fold[searchname="' + searchname + '"]';
-      const foldExists = await page.evaluate((s) => !!document.querySelector(s), foldSel);
-      if (foldExists) {
-        await page.click(foldSel, { label: "expand filter " + dim });
-        await page.waitForTimeout(1500);
+      const foldClicked = await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        if (!el) return false;
+        el.scrollIntoView({ block: 'center' });
+        el.click();
+        return true;
+      }, foldSel);
+      if (foldClicked) {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          await page.waitForTimeout(300);
+          const cnt = await page.evaluate((sel) => {
+            const u = document.querySelector(sel);
+            return u ? u.querySelectorAll('a').length : 0;
+          }, portSel);
+          if (cnt > 0) break;
+        }
       }
     }
     const clicked = await page.evaluate(({ portSel, val }) => {
@@ -234,14 +256,48 @@ async function applySort(page, sortMode, isAdvanced) {
     if (res.applied) await page.waitForTimeout(2200);
     return res;
   }
-  const res = await page.evaluate((labels) => {
+  const res = await page.evaluate(({ mode, labels }) => {
+    const sortBox = document.querySelector('.sort');
+    if (sortBox) {
+      const items = [...sortBox.querySelectorAll('.item')];
+      if (mode === 'date-desc' || mode === 'date-asc') {
+        const dateItem = items.find(it => /日期/.test(it.innerText || ''));
+        if (dateItem) {
+          const isCurrent = dateItem.classList.contains('current');
+          const em = dateItem.querySelector('em');
+          if (mode === 'date-desc') {
+            if (isCurrent && em?.classList.contains('down')) {
+              return { applied: true, already: true, matched: (dateItem.innerText || '').trim() + ' (降序)' };
+            }
+            const arrow = dateItem.querySelector('i.arrow-bottom, i[order_index="0"]') || dateItem.querySelector('.t') || dateItem;
+            arrow.click();
+            return { applied: true, matched: (dateItem.innerText || '').trim() + ' (降序)' };
+          }
+          if (mode === 'date-asc') {
+            if (isCurrent && em?.classList.contains('up')) {
+              return { applied: true, already: true, matched: (dateItem.innerText || '').trim() + ' (升序)' };
+            }
+            const arrow = dateItem.querySelector('i.arrow-top, i[order_index="1"]') || dateItem.querySelector('.t') || dateItem;
+            arrow.click();
+            return { applied: true, matched: (dateItem.innerText || '').trim() + ' (升序)' };
+          }
+        }
+      } else if (mode === 'relevance') {
+        const relItem = items.find(it => /综合推荐|相关度/.test(it.innerText || ''));
+        if (relItem) {
+          const target = relItem.querySelector('i[order_index="2"], .t') || relItem;
+          target.click();
+          return { applied: true, matched: (relItem.innerText || '').trim() };
+        }
+      }
+    }
     const links = [...document.querySelectorAll('.sort a, .order a, [class*="sort"] a, [class*="sort"] span, li a')].filter(e => e.offsetParent !== null);
     const match = links.find(a => labels.some(lb => a.innerText.includes(lb)));
     if (!match) return { applied: false, reason: "未找到普通检索排序控件" };
     match.click();
     return { applied: true, matched: match.innerText.trim() };
-  }, targets);
-  if (res.applied) await page.waitForTimeout(2200);
+  }, { mode: sortMode, labels: targets });
+  if (res.applied && !res.already) await page.waitForTimeout(2200);
   return res;
 }
 
@@ -268,11 +324,15 @@ async function gotoResultPage(page, pageNum) {
 async function extractResultRows(page, db, limit) {
   const linkPattern = db === "law" ? "/chl/" : "/pfnl/";
   return await page.evaluate(({ linkPattern, limit }) => {
-    const totalEl = document.querySelector('.total-num, .result-count, .el-pagination__total, .count, .search-result-count, .list-title span, #totalCount, .total, .search-num, .case-num');
-    let totalText = totalEl?.innerText?.replace(/\s+/g, ' ').trim() || null;
+    const totalNodes = [...document.querySelectorAll('.total-num, .result-count, .el-pagination__total, .count, .search-result-count, .list-title span, #totalCount, .total, .search-num, .case-num')];
+    const totalMatchNode = totalNodes.find(el => el.offsetParent !== null && /共\s*[\d,]+\s*[篇条]/.test(el.innerText || ''));
+    let totalText = totalMatchNode?.innerText?.replace(/\s+/g, ' ').trim() || null;
     if (!totalText) {
       const m = (document.body?.innerText || "").match(/共\s*[\d,]+\s*[篇条]/);
       if (m) totalText = m[0].replace(/\s+/g, '');
+    }
+    if (!totalText) {
+      totalText = totalNodes.find(el => el.offsetParent !== null && /\d/.test(el.innerText || ''))?.innerText?.replace(/\s+/g, ' ').trim() || null;
     }
     const seen = new Set();
     const rows = [];
@@ -325,9 +385,9 @@ async function main() {
     return;
   }
 
-  const spaceId = opts["space-id"] !== undefined ? Number(opts["space-id"]) : null;
+  const spaceId = parseIntOpt(opts["space-id"], null, "space-id");
   const keepSpace = parseBool(opts["keep-space"], false);
-  const timeout = Number(opts.timeout || 30000);
+  const timeout = parseIntOpt(opts.timeout, 30000, "timeout");
   let result;
 
   if (cmd === "close") {
@@ -338,10 +398,11 @@ async function main() {
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.targetUrl, { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2200);
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(2000);
         const auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired) {
-          if (!auth.loggedIn && !auth.onLoginPage) {
+          if (!auth.loggedIn && !auth.onLoginPage && !auth.captchaRequired) {
             const loginHref = await page.evaluate(() => {
               const a = [...document.querySelectorAll('a')].find(el => /^(登录|立即登录|请登录)$/.test(el.innerText.trim()) && el.offsetParent !== null);
               return a?.href || null;
@@ -389,7 +450,8 @@ async function main() {
         let auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn && !auth.captchaRequired) {
           await page.goto("https://www.pkulaw.com/case", { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2200);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(2000);
           auth = await detectAuthAndCaptcha(page);
         }
         const verified = auth.loggedIn && !auth.captchaRequired;
@@ -414,15 +476,16 @@ async function main() {
     const q = opts.q || "";
     const filters = parseFilters(opts.filter);
     const sort = opts.sort || null;
-    const pageNum = Number(opts.page || 1);
-    const limit = Number(opts.limit || 20);
+    const pageNum = parseIntOpt(opts.page, 1, "page");
+    const limit = parseIntOpt(opts.limit, 20, "limit");
     const entryUrl = db === "law" ? "https://www.pkulaw.com/law" : "https://www.pkulaw.com/case";
 
     result = runPkulaw(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2000);
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(1800);
         const auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired) {
           await task.handOff();
@@ -482,8 +545,8 @@ async function main() {
     const entryUrl = db === "law" ? "https://www.pkulaw.com/advanced/law/chl" : "https://www.pkulaw.com/advanced/case/pfnl";
     const filters = parseFilters(opts.filter);
     const sort = opts.sort || null;
-    const pageNum = Number(opts.page || 1);
-    const limit = Number(opts.limit || 20);
+    const pageNum = parseIntOpt(opts.page, 1, "page");
+    const limit = parseIntOpt(opts.limit, 20, "limit");
     const advParams = {
       title: opts.title || "", title2: opts.title2 || "", titleOp: opts["title-op"] || "并且",
       fulltext: opts.fulltext || "", fulltext2: opts.fulltext2 || "", fulltextOp: opts["fulltext-op"] || "并且",
@@ -497,7 +560,8 @@ async function main() {
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2500);
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(2200);
         const auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired) {
           await task.handOff();
@@ -629,7 +693,7 @@ async function main() {
   } else if (cmd === "detail") {
     const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
     if (urls.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
-    const delay = Number(opts.delay || 1800);
+    const delay = parseIntOpt(opts.delay, 1800, "delay");
     result = runPkulaw(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
@@ -639,7 +703,8 @@ async function main() {
           const u = PAYLOAD.urls[i];
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2000);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(1800);
           const auth = await detectAuthAndCaptcha(page);
           if (!auth.loggedIn || auth.captchaRequired) {
             stoppedForAuth = { index: i, url: u, ...auth };
@@ -649,14 +714,18 @@ async function main() {
           const doc = await page.evaluate(() => {
             const title = document.querySelector('h2.title, .title-box h2, .article-title, h1')?.innerText?.trim() || document.title;
             const fields = [...document.querySelectorAll('.fields ul li, .base-info li, .info-list li')].map(li => li.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean);
-            const fullText = (document.querySelector('#divFullText, .fulltext, .article-content, .content-box')?.innerText || "").trim();
+            const fullTextEl = ['#divFullText', '.fulltext', '.article-content', '.content-box']
+              .flatMap(sel => [...document.querySelectorAll(sel)])
+              .find(el => el.offsetParent !== null && (el.innerText || "").trim().length > 0)
+              || document.querySelector('#divFullText, .fulltext, .article-content, .content-box');
+            const fullText = (fullTextEl?.innerText || "").trim();
             const lines = fullText.split(/\n+/).map(s => s.trim()).filter(Boolean);
             const courtViewIdx = lines.findIndex(l => /^(本院认为|本院再审认为|本院经审查认为|经审查，本院认为|本院经审理认为)/.test(l));
             const holdingIdx = lines.findIndex((l, idx) => idx >= (courtViewIdx >= 0 ? courtViewIdx : 0) && /(判决如下|裁定如下|决定如下|调解协议如下)/.test(l));
             const courtView = courtViewIdx >= 0 ? lines.slice(courtViewIdx, holdingIdx > courtViewIdx ? holdingIdx : Math.min(lines.length, courtViewIdx + 12)).join("\n") : null;
             const holding = holdingIdx >= 0 ? lines.slice(holdingIdx, Math.min(lines.length, holdingIdx + 12)).join("\n") : null;
             const hasEditorial = /【裁判要旨】|【评析】|【案例评析】|【法宝评析】|编者按/.test(fullText.slice(0, 1500));
-            const fbCodeMatch = document.body.innerText.match(/CLI\.[A-Z]+\.\d+/);
+            const fbCodeMatch = (document.body?.innerText || "").match(/CLI\.[A-Z]+\.\d+/);
             return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0] : null, hasEditorial, fields, fullTextLength: fullText.length, courtView, holding, fullText };
           });
           items.push(doc);
@@ -680,15 +749,17 @@ async function main() {
     if (urls.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");
     const format = (opts.format || "word").toLowerCase();
     const formatMap = { word: "#tool-word", wps: "#tool-wps", pdf: "#tool-pdf", txt: "#tool-txt", html: "#tool-hyper", pure: "#tool-pure" };
+    const extMap = { word: "doc", wps: "wps", pdf: "pdf", txt: "txt", html: "html", pure: "doc" };
     const radioSel = formatMap[format];
     if (!radioSel) throw new Error(`不支持的下载格式: ${format}（支持 word|wps|pdf|txt|html|pure）`);
+    const fallbackExt = extMap[format] || "doc";
     const keepFields = parseBool(opts["keep-fields"], true);
     const keepRelated = parseBool(opts["keep-related"], false);
     const outDir = opts["out-dir"] ? path.resolve(opts["out-dir"]) : null;
     const outFile = opts.out ? path.resolve(opts.out) : null;
     if (!outDir && !outFile) throw new Error("download 命令需要指定 --out-dir <绝对目录> 或 --out <单文件绝对路径>");
     if (urls.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录> 而非 --out");
-    const delay = Number(opts.delay || 2500);
+    const delay = parseIntOpt(opts.delay, 2500, "delay");
 
     result = runPkulaw(
       String.raw`
@@ -701,7 +772,8 @@ async function main() {
           const u = PAYLOAD.urls[i];
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2200);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(2000);
           const auth = await detectAuthAndCaptcha(page);
           if (!auth.loggedIn || auth.captchaRequired) {
             stoppedForAuth = { index: i, url: u, ...auth };
@@ -709,11 +781,14 @@ async function main() {
             break;
           }
           const prepared = await page.evaluate(({ radioSel, keepFields, keepRelated }) => {
+            const fullDl = document.querySelector('.fullDownload');
             const dc = document.querySelector('.fullDownload .down-content');
             const radio = document.querySelector(radioSel);
             const btn = document.querySelector('#linkDownload');
             if (!dc || !radio || !btn) return { ok: false, reason: "未找到北大法宝官方下载面板（可能无下载权限或页面未完整加载）" };
+            if (fullDl) fullDl.style.zIndex = '2147483647';
             dc.style.display = 'block';
+            dc.style.zIndex = '2147483647';
             radio.checked = true;
             radio.dispatchEvent(new Event('change', { bubbles: true }));
             const kf = document.querySelector('#cbkKeepFields');
@@ -725,7 +800,11 @@ async function main() {
           if (!prepared.ok) { downloaded.push({ url: u, ok: false, error: prepared.reason }); continue; }
 
           const dlPromise = page.waitForEvent("download", { timeout: 25000 }).catch(e => ({ __err: e.message }));
-          await page.click("#linkDownload", { label: "confirm pkulaw download" });
+          // 使用原生 DOM click() 触发确认下载，避免 Windows 窄视口或高 DPI 下右侧“类案报告”浮层拦截指针事件
+          await page.evaluate(() => {
+            const btn = document.querySelector('#linkDownload');
+            if (btn) btn.click();
+          });
           const dl = await dlPromise;
           if (!dl || dl.__err) {
             await page.waitForTimeout(1200);
@@ -735,9 +814,13 @@ async function main() {
             if (afterAuth.captchaRequired) { stoppedForAuth = { index: i, url: u, ...afterAuth }; await task.handOff(); break; }
             continue;
           }
-          const suggested = dl.suggestedFilename() || ("pkulaw_" + (i + 1) + "." + PAYLOAD.format);
-          const safeName = sanitizeFilenameForCrossPlatform(suggested, PAYLOAD.outDir, PAYLOAD.format);
-          const savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          const suggested = dl.suggestedFilename() || ("pkulaw_" + (i + 1) + "." + PAYLOAD.fallbackExt);
+          const effectiveDir = PAYLOAD.outDir || pathMod.dirname(PAYLOAD.outFile);
+          const safeName = sanitizeFilenameForCrossPlatform(suggested, effectiveDir, PAYLOAD.fallbackExt);
+          let savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          if (!(PAYLOAD.outFile && PAYLOAD.urls.length === 1)) {
+            savePath = await resolveUniqueSavePath(fsMod, pathMod, savePath);
+          }
           await fsMod.mkdir(pathMod.dirname(savePath), { recursive: true });
           await dl.saveAs(savePath);
           const st = await fsMod.stat(savePath);
@@ -754,7 +837,7 @@ async function main() {
           stoppedForAuth,
         });
       `,
-      { spaceId, keepSpace, timeout, urls, format, radioSel, keepFields, keepRelated, outDir, outFile, delay },
+      { spaceId, keepSpace, timeout, urls, format, fallbackExt, radioSel, keepFields, keepRelated, outDir, outFile, delay },
     );
   } else {
     throw new Error(`未知命令: ${cmd}（运行 --help 查看帮助）`);

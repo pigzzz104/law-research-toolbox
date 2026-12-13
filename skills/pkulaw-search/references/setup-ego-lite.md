@@ -24,7 +24,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" doctor
 
 1. **下载安装**：前往 <https://lite.ego.app/> 下载 Windows 安装包并运行。
    - 若遇到 **Windows SmartScreen** 拦截弹窗，点击 **“更多信息（More info）”** → **“仍要运行（Run anyway）”**。
-2. **完成首次 Onboarding**：安装后打开 `ego lite`，在图形界面完成首次引导（可按需选择从 Chrome/Edge 导入数据）。该步骤会自动将 `ego-browser` 注册到系统 `PATH`。
+2. **完成首次 Onboarding**：安装后打开 `ego lite`，在图形界面完成首次引导（可按需选择从 Chrome/Edge 导入数据）。该步骤会自动将 `ego-browser` 注册到系统 `PATH`（默认位于 `%USERPROFILE%\.local\share\ego\active_version_dir\ego-browser.exe`，`pkulaw.mjs` 亦会自动兜底探测该路径）。
 3. **重开终端刷新 PATH**：Windows 环境变量仅对新启动的进程生效，请关闭并重新打开终端 / IDE / Agent 客户端。
 4. **验证命令可用**：
    - PowerShell：

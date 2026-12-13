@@ -11,6 +11,8 @@ import {
   loadUrlsFromOpts,
   parseBool,
   parseCliArgs,
+  parseIntOpt,
+  readTextFileSmart,
   runDoctor,
   runEgoScript,
 } from "./ego-runtime.mjs";
@@ -253,7 +255,7 @@ function isClsciSource(sourceName) {
 }
 
 async function detectCnkiAuthAndCaptcha(page) {
-  const captchaRequired = await detectVisibleCaptcha(page);
+  const domCaptcha = await detectVisibleCaptcha(page);
   const info = await page.evaluate(() => {
     const url = location.href;
     const title = document.title;
@@ -268,12 +270,13 @@ async function detectCnkiAuthAndCaptcha(page) {
       if (m) orgName = m[1];
     }
     const userName = userEl?.innerText?.trim() || null;
-    const onLoginPage = /login\.cnki\.net|fsso\.cnki\.net|passport|carsi/i.test(url) || /用户登录|机构登录|CARSI/.test(title);
+    const onVerifyPage = /\/verify\/home|captchaType=/i.test(url) || /安全验证/.test(title);
+    const onLoginPage = !onVerifyPage && (/login\.cnki\.net|fsso\.cnki\.net|passport|carsi/i.test(url) || /用户登录|机构登录|CARSI/.test(title));
     const hasLogout = /退出|注销/.test(headerText);
-    const loggedIn = !onLoginPage && (!!orgName || !!userName || hasLogout);
-    return { url, title, loggedIn, orgName, userName, onLoginPage, headerSample: headerText.slice(0, 140) };
-  });
-  return { ...info, captchaRequired };
+    const loggedIn = !onVerifyPage && !onLoginPage && (!!orgName || !!userName || hasLogout);
+    return { url, title, loggedIn, orgName, userName, onLoginPage, onVerifyPage, headerSample: headerText.slice(0, 140) };
+  }).catch(() => ({ url: "", title: "", loggedIn: false, orgName: null, userName: null, onLoginPage: false, onVerifyPage: false, headerSample: "" }));
+  return { ...info, captchaRequired: domCaptcha || !!info.onVerifyPage };
 }
 `;
 
@@ -296,7 +299,8 @@ function normalizeFieldCode(f) {
     "文献来源": "LY", "期刊": "LY", "刊名": "LY", "LY": "LY",
     "分类号": "CLC", "CLC": "CLC",
   };
-  return map[String(f || "SU").trim()] || "SU";
+  const s = String(f || "SU").trim();
+  return map[s.toUpperCase()] || map[s] || "SU";
 }
 
 function normalizeSourceKeys(raw) {
@@ -335,7 +339,7 @@ async function main() {
 
   if (cmd === "cite") {
     if (!opts.in) throw new Error("cite 命令需要传入 --in <detail_or_search.json>");
-    const raw = JSON.parse(fs.readFileSync(path.resolve(opts.in), "utf8"));
+    const raw = JSON.parse(readTextFileSmart(opts.in));
     const srcItems = Array.isArray(raw) ? raw : raw.items || raw.rows || [];
     const seen = new Set();
     const deduped = [];
@@ -395,9 +399,9 @@ async function main() {
     return;
   }
 
-  const spaceId = opts["space-id"] !== undefined ? Number(opts["space-id"]) : null;
+  const spaceId = parseIntOpt(opts["space-id"], null, "space-id");
   const keepSpace = parseBool(opts["keep-space"], false);
-  const timeout = Number(opts.timeout || 30000);
+  const timeout = parseIntOpt(opts.timeout, 30000, "timeout");
   let result;
 
   if (cmd === "close") {
@@ -407,10 +411,11 @@ async function main() {
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         await page.goto("https://kns.cnki.net/kns8s/AdvSearch", { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2200);
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(2000);
         const auth = await detectCnkiAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired) {
-          if (!auth.loggedIn && !auth.onLoginPage) {
+          if (!auth.loggedIn && !auth.onLoginPage && !auth.captchaRequired) {
             await page.evaluate(() => {
               const a = [...document.querySelectorAll('a')].find(el => /^(个人登录|登录|机构登录)$/.test(el.innerText.trim()) && el.offsetParent !== null);
               a?.click();
@@ -449,7 +454,8 @@ async function main() {
         let auth = await detectCnkiAuthAndCaptcha(page);
         if (!auth.loggedIn && !auth.captchaRequired) {
           await page.goto("https://kns.cnki.net/kns8s/AdvSearch", { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2200);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(2000);
           auth = await detectCnkiAuthAndCaptcha(page);
         }
         const verified = auth.loggedIn && !auth.captchaRequired;
@@ -483,16 +489,17 @@ async function main() {
     const yearFrom = opts["year-from"] ? String(opts["year-from"]).trim() : "";
     const yearTo = opts["year-to"] ? String(opts["year-to"]).trim() : "";
     const sort = opts.sort || null;
-    const pageNum = Number(opts.page || 1);
-    const limit = Number(opts.limit || 20);
+    const pageNum = parseIntOpt(opts.page, 1, "page");
+    const limit = parseIntOpt(opts.limit, 20, "limit");
 
     result = runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         await page.goto("https://kns.cnki.net/kns8s/AdvSearch", { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2200);
-        const initCaptcha = await detectVisibleCaptcha(page);
-        if (initCaptcha) {
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(2000);
+        const initAuth = await detectCnkiAuthAndCaptcha(page);
+        if (initAuth.captchaRequired) {
           await task.handOff();
           emitResult({ ok: false, spaceId: task.spaceId, captchaRequired: true, actionRequired: "USER_SOLVE_CAPTCHA", message: "触发人机验证，请手动完成后继续。" });
         } else {
@@ -644,7 +651,7 @@ async function main() {
             const allRows = trs.map((tr) => {
               const a = tr.querySelector('td.name a.fz14');
               if (!a) return null;
-              const source = tr.querySelector('td.source')?.innerText?.replace(/\s+/g, ' ').trim() || "";
+              const source = tr.querySelector('td.source, td.unit, td.company')?.innerText?.replace(/\s+/g, ' ').trim() || "";
               const isClsci = checkClsci(source);
               return {
                 title: a.innerText.replace(/\s+/g, ' ').trim(),
@@ -694,7 +701,7 @@ async function main() {
   } else if (cmd === "detail") {
     const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
     if (urls.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
-    const delay = Number(opts.delay || 2200);
+    const delay = parseIntOpt(opts.delay, 2200, "delay");
     result = runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
@@ -704,7 +711,8 @@ async function main() {
           const u = PAYLOAD.urls[i];
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2400);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(2200);
           const auth = await detectCnkiAuthAndCaptcha(page);
           if (auth.captchaRequired || auth.onLoginPage) {
             stoppedForAuth = { index: i, url: u, ...auth };
@@ -772,74 +780,94 @@ async function main() {
     }
   } else if (cmd === "journal") {
     if (!opts.name) throw new Error("journal 命令需要传入 --name <期刊名>，如 --name \"法学研究\"");
-    const limit = Number(opts.limit || 15);
+    const limit = parseIntOpt(opts.limit, 15, "limit");
     result = runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网期刊导航");
         await page.goto("https://navi.cnki.net/knavi/journals/index", { timeout: PAYLOAD.timeout });
-        await page.waitForTimeout(2200);
-        await page.fill("#txt_1_value1", PAYLOAD.name);
-        await page.click("#btnSearch", { label: "search journal in navi" });
-        await page.waitForTimeout(2600);
-        const list = await page.evaluate((targetName) => {
-          const cards = [...document.querySelectorAll('.re_brief, .list_tup li, .result-con-l li, .search-list li, dd')].map(el => {
-            const a = el.querySelector('a[href*="/knavi/detail"], a[href*="journals/"]');
-            if (!a) return null;
-            const text = el.innerText.replace(/\s+/g, ' ').trim();
-            const titleLine = (el.querySelector('h1, h2, h3, .tit, a')?.innerText || "").split(/\n/)[0].trim();
-            const compIf = text.match(/复合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
-            const normIf = text.match(/综合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
-            return { title: titleLine, href: a.href, compositeIF: compIf, comprehensiveIF: normIf, summary: text.slice(0, 180) };
-          }).filter(x => x && x.href && /detail/.test(x.href));
-          // 优先精确匹配刊名
-          cards.sort((a, b) => (b.title === targetName ? 1 : 0) - (a.title === targetName ? 1 : 0));
-          return cards;
-        }, PAYLOAD.name);
+        await waitForDomReady(page, PAYLOAD.timeout);
+        await page.waitForTimeout(1500);
+        const initAuth = await detectCnkiAuthAndCaptcha(page);
+        if (initAuth.captchaRequired) {
+          await task.handOff();
+          emitResult({
+            ok: false,
+            spaceId: task.spaceId,
+            spaceKept: true,
+            captchaRequired: true,
+            actionRequired: "USER_SOLVE_CAPTCHA",
+            message: "访问知网期刊导航触发人机验证，已移交控制权，请手动完成后继续。",
+          });
+        } else {
+          await page.waitForSelector("#txt_1_value1", { state: "visible", timeout: 15000 });
+          await page.fill("#txt_1_value1", PAYLOAD.name);
+          await page.evaluate(() => {
+            const btn = document.querySelector("#btnSearch");
+            if (btn) btn.click();
+          });
+          await page.waitForTimeout(2800);
+          const list = await page.evaluate((targetName) => {
+            const cards = [...document.querySelectorAll('.re_brief, .list_tup li, .result-con-l li, .search-list li, dd')].map(el => {
+              const a = el.querySelector('a[href*="/knavi/detail"], a[href*="journals/"]');
+              if (!a) return null;
+              const text = el.innerText.replace(/\s+/g, ' ').trim();
+              const titleLine = (el.querySelector('h1, h2, h3, .tit, a')?.innerText || "").split(/\n/)[0].trim();
+              const compIf = text.match(/复合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
+              const normIf = text.match(/综合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
+              return { title: titleLine, href: a.href, compositeIF: compIf, comprehensiveIF: normIf, summary: text.slice(0, 180) };
+            }).filter(x => x && x.href && /detail/.test(x.href));
+            // 优先精确匹配刊名
+            cards.sort((a, b) => (b.title === targetName ? 1 : 0) - (a.title === targetName ? 1 : 0));
+            return cards;
+          }, PAYLOAD.name);
 
-        let detail = null;
-        const best = list[0];
-        if (best?.href) {
-          await page.goto(best.href, { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2600);
-          detail = await page.evaluate((limit) => {
-            const badges = [...document.querySelectorAll('.journalType span, .titbox span, .type span')].map(e => e.innerText.trim()).filter(Boolean);
-            const baseInfo = [...document.querySelectorAll('#J_sumBtn-params p, .hostUnit, .infobox p, .baseinfo li')].map(e => e.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean);
-            const columns = [...document.querySelectorAll('#CataLogContent dt, .catalog-list dt')].map(e => e.innerText.trim()).filter(Boolean);
-            const seenHref = new Set();
-            const toc = [];
-            for (const dd of document.querySelectorAll('#CataLogContent dd, .catalog-list dd')) {
-              const a = dd.querySelector('a[href*="article/abstract"], a');
-              if (!a || !a.href || seenHref.has(a.href)) continue;
-              seenHref.add(a.href);
-              const title = a.innerText.replace(/\s+/g, ' ').trim();
-              const author = dd.querySelector('.author, span.author')?.innerText?.replace(/\s+/g, ' ').trim() || "";
-              const pages = dd.querySelector('.company, .page, span:last-child')?.innerText?.trim() || "";
-              const fullLine = dd.innerText.replace(/\s+/g, ' ').trim();
-              toc.push({ title, author, pages, line: fullLine.slice(0, 140), href: a.href });
-              if (toc.length >= limit) break;
-            }
-            const activeIssue = document.querySelector('#J_issueTitle, .issue-title, .yearissue .active, .yearissue .current, #yearissue0 .active, .curr-issue')?.innerText?.replace(/\s+/g, ' ').trim() || null;
-            const isOnlineFirst = columns.length === 0 && toc.some(t => /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(t.pages || t.line || ""));
-            return { url: location.href, issueTitle: activeIssue, isOnlineFirst, badges: [...new Set(badges)], baseInfo: [...new Set(baseInfo)].slice(0, 15), columns: [...new Set(columns)], toc };
-          }, PAYLOAD.limit);
+          let detail = null;
+          const best = list[0];
+          if (best?.href) {
+            await page.goto(best.href, { timeout: PAYLOAD.timeout });
+            await waitForDomReady(page, PAYLOAD.timeout);
+            await page.waitForTimeout(2400);
+            detail = await page.evaluate((limit) => {
+              const badges = [...document.querySelectorAll('.journalType span, .titbox span, .type span')].map(e => e.innerText.trim()).filter(Boolean);
+              const baseInfo = [...document.querySelectorAll('#J_sumBtn-params p, .hostUnit, .infobox p, .baseinfo li')].map(e => e.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean);
+              const columns = [...document.querySelectorAll('#CataLogContent dt, .catalog-list dt')].map(e => e.innerText.trim()).filter(Boolean);
+              const seenHref = new Set();
+              const toc = [];
+              for (const dd of document.querySelectorAll('#CataLogContent dd, .catalog-list dd')) {
+                const a = dd.querySelector('a[href*="article/abstract"], a');
+                if (!a || !a.href || seenHref.has(a.href)) continue;
+                seenHref.add(a.href);
+                const title = a.innerText.replace(/\s+/g, ' ').trim();
+                const author = dd.querySelector('.author, span.author')?.innerText?.replace(/\s+/g, ' ').trim() || "";
+                const pages = dd.querySelector('.company, .page, span:last-child')?.innerText?.trim() || "";
+                const fullLine = dd.innerText.replace(/\s+/g, ' ').trim();
+                toc.push({ title, author, pages, line: fullLine.slice(0, 140), href: a.href });
+                if (toc.length >= limit) break;
+              }
+              const activeIssue = document.querySelector('#J_issueTitle, .issue-title, .yearissue .active, .yearissue .current, #yearissue0 .active, .curr-issue')?.innerText?.replace(/\s+/g, ' ').trim() || null;
+              const isOnlineFirst = columns.length === 0 && toc.some(t => /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(t.pages || t.line || ""));
+              return { url: location.href, issueTitle: activeIssue, isOnlineFirst, badges: [...new Set(badges)], baseInfo: [...new Set(baseInfo)].slice(0, 15), columns: [...new Set(columns)], toc };
+            }, PAYLOAD.limit);
+          }
+
+          const afterAuth = await detectCnkiAuthAndCaptcha(page);
+          const captchaRequired = afterAuth.captchaRequired;
+          if (captchaRequired) await task.handOff();
+          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+
+          emitResult({
+            ok: !captchaRequired && list.length > 0,
+            spaceId: task.spaceId,
+            spaceKept: PAYLOAD.keepSpace || captchaRequired,
+            captchaRequired,
+            actionRequired: captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            queryName: PAYLOAD.name,
+            matchedCount: list.length,
+            candidates: list.slice(0, 5),
+            selected: best || null,
+            detail,
+          });
         }
-
-        const captchaRequired = await detectVisibleCaptcha(page);
-        if (captchaRequired) await task.handOff();
-        else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
-
-        emitResult({
-          ok: !captchaRequired && list.length > 0,
-          spaceId: task.spaceId,
-          spaceKept: PAYLOAD.keepSpace || captchaRequired,
-          captchaRequired,
-          actionRequired: captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
-          queryName: PAYLOAD.name,
-          matchedCount: list.length,
-          candidates: list.slice(0, 5),
-          selected: best || null,
-          detail,
-        });
       `,
       { spaceId, keepSpace, timeout, name: opts.name, limit },
     );
@@ -852,7 +880,7 @@ async function main() {
     const outFile = opts.out ? path.resolve(opts.out) : null;
     if (!outDir && !outFile) throw new Error("download 命令需要指定 --out-dir <绝对目录> 或 --out <单文件绝对路径>");
     if (urls.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录>");
-    const delay = Number(opts.delay || 3000);
+    const delay = parseIntOpt(opts.delay, 3000, "delay");
 
     result = runCnki(
       String.raw`
@@ -866,7 +894,8 @@ async function main() {
           const u = PAYLOAD.urls[i];
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
-          await page.waitForTimeout(2400);
+          await waitForDomReady(page, PAYLOAD.timeout);
+          await page.waitForTimeout(2200);
 
           const auth = await detectCnkiAuthAndCaptcha(page);
           if (auth.captchaRequired || auth.onLoginPage) {
@@ -931,8 +960,12 @@ async function main() {
           }
 
           const suggested = dl.suggestedFilename() || ((btnInfo.title || ("cnki_" + (i + 1))) + "." + PAYLOAD.format);
-          const safeName = sanitizeFilenameForCrossPlatform(suggested, PAYLOAD.outDir, PAYLOAD.format);
-          const savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          const effectiveDir = PAYLOAD.outDir || pathMod.dirname(PAYLOAD.outFile);
+          const safeName = sanitizeFilenameForCrossPlatform(suggested, effectiveDir, PAYLOAD.format);
+          let savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          if (!(PAYLOAD.outFile && PAYLOAD.urls.length === 1)) {
+            savePath = await resolveUniqueSavePath(fsMod, pathMod, savePath);
+          }
           await fsMod.mkdir(pathMod.dirname(savePath), { recursive: true });
           await dl.saveAs(savePath);
 
