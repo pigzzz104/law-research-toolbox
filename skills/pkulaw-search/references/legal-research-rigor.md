@@ -24,5 +24,6 @@
 
 ## 3. 推荐的大规模类案检索协同模式
 
-- **检索与复核分离**：由主流程或检索子智能体完成 `search`/`advanced` + `detail` 落盘 `verified_cases.json`，再由独立复核子智能体对照 `verified_cases.json` 逐条校验贴合度、引文逐字一致性与反杀风险。
-- **附件留痕**：最终确认呈庭的核心类案，统一调用 `download --format pdf`（或 `word`）配 `--keep-fields true --keep-related false` 导出官方原文存档，确保案号、审判人员、审结日期与法宝引证码齐全可查。
+- **检索与复核分离**：由单一检索子智能体串行完成 `search`/`advanced` + `detail` 落盘 `verified_cases.json`（严禁多个子智能体并发打北大法宝），再由独立复核子智能体对照 `verified_cases.json` 逐条校验贴合度、引文逐字一致性与反杀风险。
+- **防风控节流与元典双源接力**：北大法宝单次批量 `detail` 控制在 5–8 篇以内，保持默认拟人节流（4s ±30% 抖动与每 5 篇长停顿）。一旦主源触发限流进入冷却期，立即无缝切换至 `yuandian.mjs`（或原生 `yuandian` MCP）接力完成剩余法条/类案检索与详情核验，并可额外调用 `hall-detect` 对成稿引文做自动化幻觉交叉验证。
+- **附件留痕**：最终确认呈庭的核心类案，北大法宝源调用 `download --format pdf`（或 `word`）配 `--keep-fields true --keep-related false` 导出官方原文；元典回退源则用 `case-detail --save-dir "<dir>"` 导出结构化 `.txt` 原文归档，确保案号、审理法院、裁判日期与来源链接齐全可查。

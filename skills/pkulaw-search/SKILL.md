@@ -1,23 +1,33 @@
 ---
 name: pkulaw-search
-description: Use when searching Chinese judicial cases or statutes on PKULaw (北大法宝, pkulaw.com), filtering precedents by court level, reference tier, procedure, cause of action, or year, running advanced multi-field or section-scoped legal queries, or downloading official Word/PDF/TXT case documents via browser automation.
+description: Use when searching Chinese judicial cases or statutes on PKULaw (北大法宝, pkulaw.com) with anti-rate-limit pacing and automatic fallback to Yuandian (元典智库 MCP, open.chineselaw.com/mcp), filtering precedents by court level, reference tier, procedure, cause of action, or year, running advanced multi-field or section-scoped legal queries, or downloading official Word/PDF/TXT case documents.
 ---
 
-# 北大法宝 V6 浏览器自动化检索技能
+# 北大法宝 V6 检索技能（含拟人抗风控 + 元典智库 MCP 无缝回退）
 
-**前置运行时依赖**：Node.js ≥ 18 与已安装并完成首次 Onboarding 的 **ego lite**（提供 `ego-browser` CLI；仅需本机安装 `ego lite`，无需额外安装 `ego-browser` Skill）。支持 **macOS 与 Windows**。
+**前置运行时依赖**：
+- **主源（北大法宝 V6）**：Node.js ≥ 18 与已安装并完成首次 Onboarding 的 **ego lite**（支持 **macOS 与 Windows**；无需额外安装 `ego-browser` Skill）。
+- **回退源（元典智库 MCP，强烈推荐选配）**：仅需 Node.js ≥ 18 与用户自备的元典开放平台 API Token（零浏览器依赖，macOS / Windows / Linux 通用；首次配置见 [references/setup-yuandian-mcp.md](./references/setup-yuandian-mcp.md)）。
 
 ## 概述
 
-通过统一跨平台脚本 `scripts/pkulaw.mjs` 驱动 `ego-browser` 操作北大法宝 V6（`pkulaw.com`），支持环境自检、手动登录移交、司法案例/法律法规普通检索与高级检索、多维左侧聚类筛选、文书全文结构化提取及官方 Word/WPS/PDF/TXT 文档下载。
+采用 **「北大法宝 V6 主检索（`scripts/pkulaw.mjs`）＋ 元典智库 MCP 回退（`scripts/yuandian.mjs` 或原生 `yuandian` MCP）」** 双源架构：
+- 主源 `pkulaw.mjs` 内置**跨进程单并发互斥锁、持久化节流账本、风控冷却保护、拟人逐字输入与阅读滚动**，覆盖司法案例 16 维筛选、法律法规 7 维筛选及官方 Word/WPS/PDF/TXT 下载；
+- 回退源 `yuandian.mjs` 在法宝限流、滑块受阻、无账号、未装 `ego lite` 或需自然语言语义检索/单条法条定位时零摩擦接管，并输出统一格式的 `courtView`、`holding` 与 `zoteroPayload`。
 
-## 核心红线（环境、登录与安全边界）
+## 核心红线（防限流风控、回退切换与安全边界）
 
-1. **先检环境**：首次使用或报错时先运行 `doctor`。若返回 `actionRequired: "INSTALL_EGO_LITE"` / `"UPGRADE_EGO_LITE"` / `"UNSUPPORTED_PLATFORM"`，停止自动化并按 [references/setup-ego-lite.md](./references/setup-ego-lite.md) 引导用户安装或升级 `ego lite`。
-2. **手动登录原则**：执行检索前先运行 `login-check --keep-space`。当返回 `actionRequired: "USER_MANUAL_LOGIN"` 时，脚本会自动打开登录页并调用 `task.handOff()` 移交控制权；**立即停止自动化并告知用户在浏览器中手动完成登录**（支持账号密码、微信扫码或 CARSI 高校机构认证）。严禁索要密码或代填凭据。
-3. **验证码零绕过**：当任意命令返回 `actionRequired: "USER_SOLVE_CAPTCHA"` 时，立即暂停并请用户在浏览器窗口中手动完成验证，完成后复用原 `--space-id` 继续。
-4. **强制收尾清理**：多步操作使用 `--keep-space` 与 `--space-id <ID>` 复用同一任务空间，全部结束后必须执行 `close --space-id <ID>`。
-5. **先核验再引用**：列表摘要不可作为裁判依据。凡写入正式法律意见、代理词或检索报告的案例，必须经 `detail` 或 `download` 核验完整“本院认为”与“裁判结果”。
+1. **先检环境**：首次使用或报错时先运行 `pkulaw.mjs doctor`（同步汇报 `ego-browser`、冷却期状态与 `yuandianFallback` 配置状态）。若未装 `ego lite` 且已配元典 Token，可直接走元典回退；若均未就绪，按 [references/setup-ego-lite.md](./references/setup-ego-lite.md) 或 [references/setup-yuandian-mcp.md](./references/setup-yuandian-mcp.md) 引导配置。
+2. **严格防限流风控纪律（避免账号/IP 频控）**：
+   - **严禁并发刷法宝**：绝不可派发多个并行子智能体同时调用 `pkulaw.mjs`（脚本已内置跨进程互斥锁强制串行，且跨命令间自动插入 3.5–6.5s 随机间隔，高频自动升档至 6.5–10.5s）。
+   - **先精筛再抓全文**：先用 `advanced --section "法院认为"` + 法院/年份筛选把候选列表收窄至最相关 5–8 篇，再调用 `detail`（默认 4s ±30% 随机抖动，每 5 篇自动长停顿 6–10s）；单次 `detail` 建议 **≤ 8 篇**，`download` 建议 **≤ 5 篇**，切勿传 `--no-throttle` 连刷。
+   - **触发限流立即止损并回退**：一旦返回 `rateLimited: true` 或 `actionRequired: "FALLBACK_TO_YUANDIAN"`，脚本会自动写入 10 分钟风控冷却期。**严禁加 `--ignore-cooldown` 硬重试撞墙**，应立即切换元典智库继续检索。
+3. **自动回退元典智库路由**：
+   - **何时回退**：法宝触发限流/冷却期、连续弹窗人机验证、用户无北大法宝账号、未安装 `ego lite`（或 Linux 环境），或用户明确需要自然语言语义找类案/按条号查法条历史版本。
+   - **如何回退**：若当前 Agent 已挂载原生 `yuandian` MCP 服务器，可直接调用对应 `yuandian_*` MCP 工具；否则调用内置 `node "<skill-dir>/scripts/yuandian.mjs"`。若返回 `actionRequired: "CONFIGURE_YUANDIAN_TOKEN"`，暂停并按 [references/setup-yuandian-mcp.md](./references/setup-yuandian-mcp.md) 指导用户首次配置自己的 API Token（**本技能绝不内置或索取明文秘钥进代码**）。
+4. **手动登录与验证码零绕过**：法宝返回 `USER_MANUAL_LOGIN` 或 `USER_SOLVE_CAPTCHA` 时立即暂停并交由用户在浏览器中手动完成，严禁代填密码或绕过滑块；如用户不愿反复过滑块，可直接改走元典回退。
+5. **强制收尾清理**：多步法宝操作复用 `--keep-space` + `--space-id <ID>`（减少新建窗口与重复登录态检测请求），结束后务必 `close --space-id <ID>`。
+6. **先核验再引用**：无论主源还是回退源，列表摘要均不可直接作为裁判依据，必须经 `detail` / `case-detail` / `law-detail` 核验完整正文。
 
 ## 快速命令参考
 
@@ -35,6 +45,12 @@ description: Use when searching Chinese judicial cases or statutes on PKULaw (�
 | 提取全文与“本院认为/裁判结果” | `node "<skill-dir>/scripts/pkulaw.mjs" detail --space-id <ID> --keep-space --url "<文书URL>" --out "<绝对路径>/cases.json"` |
 | 下载官方 Word / PDF / TXT | `node "<skill-dir>/scripts/pkulaw.mjs" download --space-id <ID> --keep-space --url "<文书URL>" --format word --out-dir "<绝对路径目录>"` |
 | 关闭并清理浏览器空间 | `node "<skill-dir>/scripts/pkulaw.mjs" close --space-id <ID>` |
+| 确认解封后手动清除冷却期 | `node "<skill-dir>/scripts/pkulaw.mjs" clear-cooldown` |
+| **【元典回退】**检查 Token 与积分 | `node "<skill-dir>/scripts/yuandian.mjs" doctor` |
+| **【元典回退】**权威/普通/语义类案检索 | `node "<skill-dir>/scripts/yuandian.mjs" search-case --mode authoritative\|judicial\|semantic --q "关键词" --reasoning "本院认为关键词" --limit 10` |
+| **【元典回退】**案例详情与原文 `.txt` 导出 | `node "<skill-dir>/scripts/yuandian.mjs" case-detail --from-file "<绝对路径>/yd_cases.json" --save-dir "<绝对路径目录>"` |
+| **【元典回退】**法规/法条检索与详情 | `node "<skill-dir>/scripts/yuandian.mjs" search-law --mode regulation\|article\|semantic --name "民法典" --q "违约金"` / `law-detail --name "中华人民共和国民法典" --article "585"` |
+| **【元典回退】**法律引用幻觉校验 | `node "<skill-dir>/scripts/yuandian.mjs" hall-detect --in "<绝对路径>/草稿.md"` |
 
 ## 典型端到端工作流
 
@@ -64,14 +80,15 @@ node "<skill-dir>/scripts/pkulaw.mjs" close --space-id 16
 ## 深入参考文档
 
 - **前置依赖 `ego lite` 安装与排障指南（macOS / Windows）**：阅读 [references/setup-ego-lite.md](./references/setup-ego-lite.md)
+- **元典智库 MCP 回退首次配置 Token 与工具映射指南**：阅读 [references/setup-yuandian-mcp.md](./references/setup-yuandian-mcp.md)
 - **页面字段、16 维案例/7 维法规筛选对照表、排序与下载细节**：阅读 [references/pkulaw-dom-and-filters.md](./references/pkulaw-dom-and-filters.md)
 - **类案检索策略、参照级别位阶与核验防反杀纪律**：阅读 [references/legal-research-rigor.md](./references/legal-research-rigor.md)
 
 ## 常见误区与避坑
 
+- **高频连刷触发北大法宝风控**：北大法宝对短时间高频检索/翻页/连抓详情极其敏感。**切勿并发启动多个法宝检索子智能体**；每轮先用精确条件过滤再抓 5–8 篇详情；一旦遇到限流直接切 `yuandian.mjs`（或原生 `yuandian` MCP）完成剩余任务，切忌反复重试延长封禁。
 - **Windows 路径与编码**：所有文件路径均应传给脚本自动解析；脚本已内置纯 ASCII 管道传输（免疫 CP936/CP437 中文乱码）、CVE-2024-27980 安全的 `.exe`/`.cmd` 调用区分，以及 Windows 禁用字符/保留设备名/260 字符 `MAX_PATH` 自动截断保护。
 - **误将预加载滑块当验证码**：北大法宝高级检索页常驻隐藏的腾讯滑块 `iframe`（`y=-1000000, opacity=0`），脚本已做可见性过滤，切勿手写粗糙 DOM 检测误判。
 - **限定段落与词距互斥**：高级检索中 `--section` 选非“不限”（如 `法院认为`）时，界面不提供“同段/同句”词距控件；需词距组合时保持 `--section 不限` 并用 `--proximity 同段|同句|间隔 --distance 30`。
 - **误把编者评析当判词原文**：`detail` 输出的 `hasEditorial: true` 表示页面含评析/裁判要旨/编者按，引用时务必严格区分编者评析与法院裁判正文。
-- **漏读完整说理**：切勿用 `lastIndexOf("本院认为")` 截取，容易跳过主说理段；使用 `detail` 输出的 `courtView`、`holding` 并核对完整 `fullText`。
-- **高频连刷触发风控**：批量抓取或下载保持默认节流间隔（`detail` ≥ 1800ms、`download` ≥ 2500ms），复杂多轮类案检索建议交由子智能体执行。
+- **漏读完整说理**：切勿用 `lastIndexOf("本院认为")` 截取，容易跳过主说理段；使用 `detail` / `case-detail` 输出的 `courtView`、`holding` 并核对完整 `fullText`。

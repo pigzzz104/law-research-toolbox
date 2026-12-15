@@ -704,6 +704,66 @@ async function waitForDomReady(page, timeoutMs = 15000) {
   return false;
 }
 
+function randomBetween(minMs, maxMs) {
+  const lo = Math.max(0, Number(minMs) || 0);
+  const hi = Math.max(lo, Number(maxMs) || lo);
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
+}
+
+async function humanWait(page, minMs = 800, maxMs = 1800) {
+  await page.waitForTimeout(randomBetween(minMs, maxMs));
+}
+
+async function humanType(page, selector, text) {
+  const value = String(text || "");
+  await humanWait(page, 160, 380);
+  await page.click(selector, { label: "focus input" }).catch(() => page.focus(selector).catch(() => {}));
+  await humanWait(page, 120, 260);
+  await page.fill(selector, "").catch(() => {});
+  await humanWait(page, 90, 200);
+  // 模拟真实人手节奏分段输入（ego-browser 原生 keyboard.insertText 完美支持中文）
+  const step = value.length > 18 ? 3 : value.length > 8 ? 2 : 1;
+  let typedOk = true;
+  try {
+    for (let i = 0; i < value.length; i += step) {
+      const chunk = value.slice(i, i + step);
+      await page.keyboard.insertText(chunk);
+      await humanWait(page, 55, 145);
+      if (i + step < value.length && Math.random() < 0.25) {
+        await humanWait(page, 100, 240);
+      }
+    }
+  } catch {
+    typedOk = false;
+  }
+  const current = await page.evaluate((sel) => {
+    const parts = String(sel).split(/>>\s*nth=/i);
+    const css = parts[0].trim();
+    const idx = parts.length > 1 ? Number(parts[1].trim()) || 0 : 0;
+    const nodes = document.querySelectorAll(css);
+    return nodes[idx]?.value ?? null;
+  }, selector).catch(() => null);
+  if (!typedOk || current !== value) {
+    await page.fill(selector, value).catch(() => {});
+  }
+  await humanWait(page, 260, 560);
+}
+
+async function humanReadScroll(page, rounds = 1) {
+  const count = Math.max(1, Math.min(3, Number(rounds) || 1));
+  for (let i = 0; i < count; i++) {
+    const dy = randomBetween(180, 480);
+    await page.evaluate((deltaY) => {
+      try {
+        window.scrollBy({ top: deltaY, behavior: "smooth" });
+      } catch {
+        window.scrollBy(0, deltaY);
+      }
+    }, dy).catch(() => {});
+    await humanWait(page, 480, 1050);
+  }
+}
+
 async function detectVisibleCaptcha(page) {
   return await page.evaluate(() => {
     if (!document.body) return false;
@@ -851,4 +911,339 @@ export function closeTaskSpaceById(spaceId) {
     `,
     { spaceId: Number(spaceId) },
   );
+}
+
+// ============================================================
+// 跨进程单并发互斥锁 + 节流账本 & 风控冷却守卫（防高频限流）
+// ============================================================
+
+const RATE_GUARD_DIR = path.join(os.tmpdir(), "law-research-toolbox-guards");
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+
+function getGuardPaths(site) {
+  const safeSite = String(site || "default").replace(/[^a-z0-9_-]/gi, "_");
+  return {
+    lockPath: path.join(RATE_GUARD_DIR, `${safeSite}.lock`),
+    statePath: path.join(RATE_GUARD_DIR, `${safeSite}.state.json`),
+  };
+}
+
+function readGuardState(statePath) {
+  try {
+    if (!fs.existsSync(statePath)) return { history: [], lastFinishedAt: 0, cooldownUntil: 0, cooldownReason: null };
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const now = Date.now();
+    const history = Array.isArray(parsed.history) ? parsed.history.filter((ts) => now - ts <= TEN_MINUTES_MS) : [];
+    return {
+      history,
+      lastFinishedAt: Number(parsed.lastFinishedAt) || 0,
+      cooldownUntil: Number(parsed.cooldownUntil) || 0,
+      cooldownReason: parsed.cooldownReason || null,
+    };
+  } catch {
+    return { history: [], lastFinishedAt: 0, cooldownUntil: 0, cooldownReason: null };
+  }
+}
+
+function writeGuardState(statePath, state) {
+  fs.mkdirSync(RATE_GUARD_DIR, { recursive: true });
+  const tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+  try {
+    fs.renameSync(tmpPath, statePath);
+  } catch {
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+}
+
+export function getRateGuardStatus(site = "pkulaw") {
+  const { statePath, lockPath } = getGuardPaths(site);
+  const state = readGuardState(statePath);
+  const now = Date.now();
+  const inCooldown = state.cooldownUntil > now;
+  let locked = false;
+  try {
+    if (fs.existsSync(lockPath)) {
+      const st = fs.statSync(lockPath);
+      locked = now - st.mtimeMs < 240000;
+    }
+  } catch {
+    locked = false;
+  }
+  return {
+    site,
+    locked,
+    recentRequests10m: state.history.length,
+    lastFinishedAt: state.lastFinishedAt || null,
+    inCooldown,
+    cooldownRemainingSec: inCooldown ? Math.ceil((state.cooldownUntil - now) / 1000) : 0,
+    cooldownReason: inCooldown ? state.cooldownReason : null,
+  };
+}
+
+export function clearSiteCooldown(site = "pkulaw") {
+  const { statePath } = getGuardPaths(site);
+  const state = readGuardState(statePath);
+  state.cooldownUntil = 0;
+  state.cooldownReason = null;
+  writeGuardState(statePath, state);
+  return { cleared: true, site };
+}
+
+export async function acquireSiteRateGuard(
+  site = "pkulaw",
+  {
+    minGapMs = 3500,
+    maxGapMs = 6500,
+    burstThreshold = 10,
+    burstMinGapMs = 6500,
+    burstMaxGapMs = 10500,
+    ignoreCooldown = false,
+    noThrottle = false,
+    lockTimeoutMs = 120000,
+  } = {},
+) {
+  fs.mkdirSync(RATE_GUARD_DIR, { recursive: true });
+  const { lockPath, statePath } = getGuardPaths(site);
+
+  const preState = readGuardState(statePath);
+  const nowPre = Date.now();
+  if (!ignoreCooldown && preState.cooldownUntil > nowPre) {
+    return {
+      allowed: false,
+      inCooldown: true,
+      cooldownRemainingSec: Math.ceil((preState.cooldownUntil - nowPre) / 1000),
+      cooldownReason: preState.cooldownReason || "此前触发频控/风控冷却",
+      recentRequests10m: preState.history.length,
+      waitedMs: 0,
+      release() {},
+    };
+  }
+
+  // 跨进程单并发互斥锁：杜绝多子智能体/多命令并发请求触发风控
+  const lockStart = Date.now();
+  let lockFd = null;
+  while (lockFd === null) {
+    try {
+      lockFd = fs.openSync(lockPath, "wx");
+      fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), "utf8");
+      fs.closeSync(lockFd);
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 240000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() - lockStart > lockTimeoutMs) {
+        return {
+          allowed: false,
+          inCooldown: false,
+          lockTimeout: true,
+          cooldownReason: "等待前序同站点任务释放并发锁超时（避免并发触发限流）",
+          waitedMs: Date.now() - lockStart,
+          release() {},
+        };
+      }
+      await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 300)));
+    }
+  }
+
+  const releaseLockFile = () => {
+    try {
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  };
+
+  // 获取锁后再复检一次冷却期（防止排队期间前序任务刚触发风控）
+  const state = readGuardState(statePath);
+  const nowLocked = Date.now();
+  if (!ignoreCooldown && state.cooldownUntil > nowLocked) {
+    releaseLockFile();
+    return {
+      allowed: false,
+      inCooldown: true,
+      cooldownRemainingSec: Math.ceil((state.cooldownUntil - nowLocked) / 1000),
+      cooldownReason: state.cooldownReason || "前序任务触发风控冷却",
+      recentRequests10m: state.history.length,
+      waitedMs: Date.now() - lockStart,
+      release() {},
+    };
+  }
+
+  let throttleWaitedMs = 0;
+  if (!noThrottle && state.lastFinishedAt > 0) {
+    const isBurst = state.history.length >= burstThreshold;
+    const lo = isBurst ? burstMinGapMs : minGapMs;
+    const hi = isBurst ? burstMaxGapMs : maxGapMs;
+    const targetGap = lo + Math.floor(Math.random() * Math.max(1, hi - lo + 1));
+    const elapsed = Date.now() - state.lastFinishedAt;
+    if (elapsed < targetGap) {
+      const waitMs = targetGap - elapsed;
+      throttleWaitedMs = waitMs;
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+
+  let released = false;
+  return {
+    allowed: true,
+    inCooldown: false,
+    recentRequests10m: state.history.length,
+    waitedMs: Date.now() - lockStart,
+    throttleWaitedMs,
+    release({ rateLimited = false, captchaRequired = false, cooldownSec = 0, reason = null } = {}) {
+      if (released) return;
+      released = true;
+      try {
+        const cur = readGuardState(statePath);
+        const now = Date.now();
+        cur.lastFinishedAt = now;
+        cur.history = [...cur.history.filter((ts) => now - ts <= TEN_MINUTES_MS), now];
+        if (rateLimited) {
+          const sec = cooldownSec > 0 ? cooldownSec : 600;
+          cur.cooldownUntil = Math.max(cur.cooldownUntil, now + sec * 1000);
+          cur.cooldownReason = reason || "触发网站限流风控，建议冷却后重试或立即回退元典智库";
+        } else if (captchaRequired) {
+          const sec = cooldownSec > 0 ? cooldownSec : 180;
+          cur.cooldownUntil = Math.max(cur.cooldownUntil, now + sec * 1000);
+          cur.cooldownReason = reason || "触发人机验证，请手动通过或回退元典智库";
+        }
+        writeGuardState(statePath, cur);
+      } finally {
+        releaseLockFile();
+      }
+    },
+  };
+}
+
+// ============================================================
+// 纯 Node 侧跨平台安全文件名工具（供离线导出与回退存档复用）
+// ============================================================
+
+export function sanitizeFilenameNode(rawName, targetDir, fallbackExt = "txt") {
+  const baseOnly = String(rawName || "").replace(/^.*[\\/]/, "");
+  const extMatch = baseOnly.match(/(\.[A-Za-z0-9]{1,8})$/);
+  const cleanFallback = String(fallbackExt || "txt").replace(/^\.+/, "") || "txt";
+  const ext = extMatch ? extMatch[1] : "." + cleanFallback;
+  let stem = extMatch ? baseOnly.slice(0, -ext.length) : baseOnly;
+  stem = stem.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\s+/g, " ").trim().replace(/[. ]+$/g, "");
+  if (!stem) stem = "document";
+  if (/^(CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(\.|$)/i.test(stem)) {
+    stem = "_" + stem;
+  }
+  const dirLen = (targetDir || "").length + 1;
+  const maxStemLen = Math.max(8, Math.min(90, 248 - dirLen - ext.length));
+  if (stem.length > maxStemLen) {
+    stem = stem.slice(0, maxStemLen).replace(/[. ]+$/g, "");
+  }
+  if (!stem) stem = "doc";
+  return stem + ext;
+}
+
+export function resolveUniqueSavePathNode(targetPath) {
+  let candidate = targetPath;
+  const dir = path.dirname(targetPath);
+  const ext = path.extname(targetPath);
+  const base = path.basename(targetPath, ext);
+  for (let n = 2; n < 1000; n++) {
+    if (!fs.existsSync(candidate)) return candidate;
+    const suffix = `_${n}`;
+    const maxBase = Math.max(4, 248 - dir.length - 1 - ext.length - suffix.length);
+    candidate = path.join(dir, base.slice(0, maxBase).replace(/[. ]+$/g, "") + suffix + ext);
+  }
+  return candidate;
+}
+
+// ============================================================
+// 元典智库（open.chineselaw.com/mcp）零硬编码 Token 探测
+// ============================================================
+
+function isPlaceholderToken(tok) {
+  if (!tok) return true;
+  const s = String(tok).trim();
+  if (s.length < 10) return true;
+  return /^(YOUR_|<|REPLACE|sk_xxx|sk_your|example|placeholder|token)/i.test(s) || /<[^>]+>/.test(s);
+}
+
+function maskToken(tok) {
+  const s = String(tok || "");
+  if (s.length <= 10) return "***";
+  return `${s.slice(0, 6)}***${s.slice(-4)}`;
+}
+
+function stripBearer(val) {
+  return String(val || "").replace(/^Bearer\s+/i, "").trim();
+}
+
+export function resolveYuandianToken({ includeSecret = false } = {}) {
+  const defaultUrl = process.env.YUANDIAN_MCP_URL?.trim() || "https://open.chineselaw.com/mcp";
+
+  const envTok = stripBearer(process.env.YUANDIAN_API_TOKEN || process.env.YUANDIAN_TOKEN || "");
+  if (!isPlaceholderToken(envTok)) {
+    return {
+      configured: true,
+      source: process.env.YUANDIAN_API_TOKEN ? "env:YUANDIAN_API_TOKEN" : "env:YUANDIAN_TOKEN",
+      url: defaultUrl,
+      tokenMasked: maskToken(envTok),
+      ...(includeSecret ? { token: envTok } : {}),
+    };
+  }
+
+  const home = os.homedir();
+  const mcpConfigCandidates = [
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+    path.join(home, ".claude.json"),
+    path.join(home, ".cursor", "mcp.json"),
+    path.join(home, ".config", "claude", "claude_desktop_config.json"),
+  ];
+  if (process.platform === "win32" && process.env.APPDATA) {
+    mcpConfigCandidates.push(path.join(process.env.APPDATA, "Claude", "claude_desktop_config.json"));
+  }
+
+  for (const cfgPath of mcpConfigCandidates) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const cfg = JSON.parse(readTextFileSmart(cfgPath));
+      const servers = cfg?.mcpServers || cfg?.servers || {};
+      const entry =
+        servers.yuandian ||
+        Object.values(servers).find(
+          (s) => typeof s?.url === "string" && /open\.chineselaw\.com\/mcp/i.test(s.url),
+        );
+      if (!entry) continue;
+      const authHeader =
+        entry?.headers?.Authorization ||
+        entry?.headers?.authorization ||
+        entry?.env?.YUANDIAN_API_TOKEN ||
+        "";
+      const tok = stripBearer(authHeader);
+      if (!isPlaceholderToken(tok)) {
+        return {
+          configured: true,
+          source: `mcp_config:${path.basename(cfgPath)}`,
+          url: entry.url || defaultUrl,
+          tokenMasked: maskToken(tok),
+          ...(includeSecret ? { token: tok } : {}),
+        };
+      }
+    } catch {
+      // ignore malformed config files
+    }
+  }
+
+  return {
+    configured: false,
+    source: null,
+    url: defaultUrl,
+    tokenMasked: null,
+    ...(includeSecret ? { token: null } : {}),
+  };
 }

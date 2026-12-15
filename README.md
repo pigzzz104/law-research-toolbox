@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | **`law-paper-writing`** | 顶层法学论文写作编排中枢 | 基于四部权威法学写作教材构建 10-Agent 协同体系，覆盖选题诊断、文献综述、大纲设计、法教义学分析、案例/类案实证研究、核心期刊摘要、初稿撰写、规范审查、模拟审稿与发表策略 10 大模式 |
 | **`cnki-search`** | 中国知网（CNKI）自动化检索 | 学术期刊/学位论文高级检索、CSSCI/北大核心/AMI 与 **CLSCI 22 刊**筛选、详情元数据与无 DOI 引文（GB/T 7714 & 中国法学会脚注）、`.ris`/`.bib` 书目导出、CNKI 期刊导航影响因子与最新目录、带 `%PDF-` 文件头验真的全文下载 |
-| **`pkulaw-search`** | 北大法宝 V6 自动化检索 | 司法案例（16 维筛选、段落限定“法院认为/裁判结果”、词距检索）与法律法规（7 维筛选、现行有效性核验）、结构化全文/本院认为/裁判结果提取、官方 Word/WPS/PDF/TXT/HTML/纯净版下载 |
+| **`pkulaw-search`** | 北大法宝 V6 自动化检索 + 元典智库回退 | 司法案例（16 维筛选、段落限定“法院认为/裁判结果”、词距检索）与法律法规（7 维筛选、现行有效性核验）、拟人防限流节流与冷却保护、官方 Word/WPS/PDF/TXT 下载，并内置 **元典智库 MCP** 作为限流/无浏览器时的法条与类案无缝回退源 |
 
 ---
 
@@ -47,6 +47,27 @@
    ```
 - 配置后，调用 `zotero` MCP 前会自动执行 `ensure-zotero` 检查运行态（未运行时后台自动启动 Zotero），随后 `cnki-search`、`pkulaw-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_update_item` / `zotero_attach_file` 入库论文、案例、法规及官方原件；
 - 未配置时，自动通过 `cnki.mjs cite --ris refs.ris` 生成标准 `.ris`/`.bib` 书目文件，零报错兜底。详细步骤见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
+
+### 3. 强烈推荐选配：元典智库 MCP（北大法宝限流/无浏览器时的法条与类案回退源）
+本插件**不内置任何 API Token**，也不在插件级 `mcp_config.json` 中强绑。当北大法宝触发限流风控、滑块受阻、未安装 `ego lite` 或需要自然语言语义找类案/按条号查法条时，可无缝回退至 **元典智库开放平台 MCP**：
+
+1. 前往 <https://open.chineselaw.com/> 注册登录并获取你的个人 API Token；
+2. 在 Agent 的全局 `mcp_config.json` 中添加（将 `<YOUR_YUANDIAN_API_TOKEN>` 替换为你的真实 Token，或设置环境变量 `YUANDIAN_API_TOKEN`）：
+   ```json
+   {
+     "mcpServers": {
+       "yuandian": {
+         "type": "http",
+         "url": "https://open.chineselaw.com/mcp",
+         "headers": {
+           "Accept": "application/json, text/event-stream",
+           "Authorization": "Bearer <YOUR_YUANDIAN_API_TOKEN>"
+         }
+       }
+     }
+   }
+   ```
+3. 运行 `node "<插件目录>/skills/pkulaw-search/scripts/yuandian.mjs" doctor` 验证连通与剩余积分（查询余额不扣费）。详细映射见 [setup-yuandian-mcp.md](./skills/pkulaw-search/references/setup-yuandian-mcp.md)。
 
 ---
 
