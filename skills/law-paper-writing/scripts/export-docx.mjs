@@ -1204,23 +1204,64 @@ function buildFooterXml(showPageNum, cfg) {
 </w:ftr>`;
 }
 
-function replaceParagraphTextPreservingStyle(pXml, newText, { runs = null, clearHintColor = true } = {}) {
+function replaceParagraphTextPreservingStyle(
+  pXml,
+  newText,
+  { runs = null, clearHintColor = true, spacing = null, indent = null } = {},
+) {
   const openTag = pXml.match(/^<w:p\b[^>]*>/)?.[0] || "<w:p>";
   let pPr = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
   if (clearHintColor) {
     pPr = pPr.replace(/<w:color\b[^>]*w:val="0000FF"[^>]*\/>/gi, `<w:color w:val="000000"/>`);
   }
-  if (Array.isArray(runs) && runs.length > 0) {
+  if (spacing && typeof spacing === "object") {
+    const attrs = [];
+    if (spacing.before != null) attrs.push(`w:before="${spacing.before}"`);
+    if (spacing.after != null) attrs.push(`w:after="${spacing.after}"`);
+    if (spacing.line != null) attrs.push(`w:line="${spacing.line}" w:lineRule="${xmlEscape(spacing.lineRule || "auto")}"`);
+    const tag = `<w:spacing ${attrs.join(" ")}/>`;
+    if (/<w:spacing\b[^>]*\/>/.test(pPr)) {
+      pPr = pPr.replace(/<w:spacing\b[^>]*\/>/, tag);
+    } else if (pPr) {
+      pPr = pPr.replace(/<w:pPr\b[^>]*>/, (m) => `${m}${tag}`);
+    } else {
+      pPr = `<w:pPr>${tag}</w:pPr>`;
+    }
+  }
+  if (indent && typeof indent === "object") {
+    const attrs = [];
+    if (indent.left != null) attrs.push(`w:left="${indent.left}"`);
+    if (indent.right != null) attrs.push(`w:right="${indent.right}"`);
+    if (indent.firstLine != null) attrs.push(`w:firstLine="${indent.firstLine}"`);
+    if (indent.firstLineChars != null) attrs.push(`w:firstLineChars="${indent.firstLineChars}"`);
+    const tag = `<w:ind ${attrs.join(" ")}/>`;
+    if (/<w:ind\b[^>]*\/>/.test(pPr)) {
+      pPr = pPr.replace(/<w:ind\b[^>]*\/>/, tag);
+    } else if (pPr) {
+      pPr = pPr.replace(/<w:pPr\b[^>]*>/, (m) => `${m}${tag}`);
+    } else {
+      pPr = `<w:pPr>${tag}</w:pPr>`;
+    }
+  }
+  if (Array.isArray(runs)) {
+    if (runs.length === 0) {
+      return `${openTag}${pPr}</w:p>`;
+    }
     const rendered = runs
       .map((r) => {
         const items = [];
         if (r.asciiFont || r.eastAsiaFont) {
           const asc = r.asciiFont || "Times New Roman";
           const ea = r.eastAsiaFont || "宋体";
-          items.push(`<w:rFonts w:ascii="${xmlEscape(asc)}" w:hAnsi="${xmlEscape(asc)}" w:eastAsia="${xmlEscape(ea)}" w:cs="${xmlEscape(asc)}"/>`);
+          const cs = r.csFont || asc;
+          const hint = r.eastAsiaHint ? ' w:hint="eastAsia"' : "";
+          items.push(
+            `<w:rFonts${hint} w:ascii="${xmlEscape(asc)}" w:hAnsi="${xmlEscape(asc)}" w:eastAsia="${xmlEscape(ea)}" w:cs="${xmlEscape(cs)}"/>`,
+          );
         }
         if (r.bold) items.push("<w:b/><w:bCs/>");
         if (r.italic) items.push("<w:i/><w:iCs/>");
+        if (r.spacingTwips != null) items.push(`<w:spacing w:val="${r.spacingTwips}"/>`);
         if (r.underline) items.push(`<w:u w:val="single"/>`);
         if (r.sizeHalfPt) items.push(`<w:sz w:val="${r.sizeHalfPt}"/><w:szCs w:val="${r.sizeHalfPt}"/>`);
         items.push(`<w:color w:val="${xmlEscape(r.color || "000000")}"/>`);
@@ -1229,11 +1270,73 @@ function replaceParagraphTextPreservingStyle(pXml, newText, { runs = null, clear
       .join("");
     return `${openTag}${pPr}${rendered}</w:p>`;
   }
+  if (newText === "") {
+    return `${openTag}${pPr}</w:p>`;
+  }
   let firstRPr = pXml.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
   if (clearHintColor && firstRPr) {
     firstRPr = firstRPr.replace(/<w:color\b[^>]*w:val="0000FF"[^>]*\/>/gi, `<w:color w:val="000000"/>`);
   }
   return `${openTag}${pPr}<w:r>${firstRPr}<w:t xml:space="preserve">${xmlEscape(newText)}</w:t></w:r></w:p>`;
+}
+
+function renderCoverTableCellRun(spec) {
+  if (!spec || spec.text === undefined || spec.text === null || spec.text === "") {
+    return "";
+  }
+  const asc = spec.asciiFont || spec.eastAsiaFont || "宋体";
+  const ea = spec.eastAsiaFont || "宋体";
+  const cs = spec.csFont || asc;
+  const items = [
+    `<w:rFonts w:hint="eastAsia" w:ascii="${xmlEscape(asc)}" w:hAnsi="${xmlEscape(asc)}" w:eastAsia="${xmlEscape(ea)}" w:cs="${xmlEscape(cs)}"/>`,
+  ];
+  if (spec.bold) items.push("<w:b/><w:bCs/>");
+  if (spec.italic) items.push("<w:i/><w:iCs/>");
+  if (spec.spacingTwips != null) items.push(`<w:spacing w:val="${spec.spacingTwips}"/>`);
+  if (spec.sizeHalfPt) items.push(`<w:sz w:val="${spec.sizeHalfPt}"/><w:szCs w:val="${spec.sizeHalfPt}"/>`);
+  items.push(`<w:color w:val="${xmlEscape(spec.color || "000000")}"/>`);
+  return `<w:r><w:rPr>${items.join("")}</w:rPr><w:t xml:space="preserve">${xmlEscape(spec.text)}</w:t></w:r>`;
+}
+
+function buildCoverTableXml(spec) {
+  const colWidths = Array.isArray(spec.colWidths) && spec.colWidths.length >= 2 ? spec.colWidths : [1520, 3600];
+  const totalWidth = colWidths.reduce((sum, w) => sum + Number(w || 0), 0);
+  const indentTwips = Number(spec.indentTwips || 0);
+  const defaultRowHeight = Number(spec.rowHeightTwips || 600);
+  const borderSz = Number(spec.borderSz || 6);
+  const cellPadBottom = Number(spec.cellPadBottom ?? 40);
+  const cellPadTop = Number(spec.cellPadTop ?? 40);
+
+  const gridCols = colWidths.map((w) => `<w:gridCol w:w="${w}"/>`).join("");
+  const rowsXml = (spec.rows || [])
+    .map((row) => {
+      const rowHeight = Number(row.heightTwips || defaultRowHeight);
+      const cells = Array.isArray(row.cells) ? row.cells : [row.label || {}, row.value || {}];
+      const tcXml = cells
+        .map((cell, ci) => {
+          const width = colWidths[ci] ?? colWidths[colWidths.length - 1];
+          const align = cell.align || (ci === 0 ? "left" : "center");
+          const vAlign = cell.vAlign || "bottom";
+          const bdr = cell.bottomBorder
+            ? `<w:tcBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="${borderSz}" w:space="0" w:color="000000"/></w:tcBorders>`
+            : `<w:tcBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tcBorders>`;
+          const runXml = Array.isArray(cell.runs)
+            ? cell.runs.map((r) => renderCoverTableCellRun(r)).join("")
+            : renderCoverTableCellRun(cell);
+          const pAfter = cell.afterTwips ?? 20;
+          return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${bdr}<w:vAlign w:val="${xmlEscape(vAlign)}"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="${pAfter}" w:line="240" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${xmlEscape(align)}"/></w:pPr>${runXml}</w:p></w:tc>`;
+        })
+        .join("");
+      return `<w:tr><w:trPr><w:trHeight w:val="${rowHeight}" w:hRule="atLeast"/></w:trPr>${tcXml}</w:tr>`;
+    })
+    .join("");
+
+  const tablePosXml =
+    spec.align === "center"
+      ? `<w:jc w:val="center"/>`
+      : `<w:tblInd w:w="${indentTwips}" w:type="dxa"/>`;
+
+  return `<w:tbl><w:tblPr><w:tblW w:w="${totalWidth}" w:type="dxa"/>${tablePosXml}<w:tblBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="${cellPadTop}" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="${cellPadBottom}" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${gridCols}</w:tblGrid>${rowsXml}</w:tbl>`;
 }
 
 function ensureTemplateFootnoteInfra(entries, footnotesXml, cfg, styleIds) {
@@ -1386,12 +1489,36 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
         throw new Error(`template-map 中索引 ${idx} 不是段落节点，实际为 ${working[idx].tag}`);
       }
       working[idx].xml = replaceParagraphTextPreservingStyle(working[idx].xml, upd.text, {
-        runs: upd.runs || null,
+        runs: upd.runs ?? null,
         clearHintColor: upd.clearHintColor !== false,
+        spacing: upd.spacing || null,
+        indent: upd.indent || null,
       });
       working[idx].text = Array.isArray(upd.runs)
         ? upd.runs.map((r) => String(r.text || "")).join("")
         : String(upd.text || "");
+    }
+  }
+
+  // 1.5 按区间替换为无边框封面底线表格
+  const tableReplaceMap = new Map();
+  const tableSkipSet = new Set();
+  if (Array.isArray(tmap.tableReplacements)) {
+    for (const tr of tmap.tableReplacements) {
+      const rs = Number(tr.startIndex);
+      const re = Number(tr.endIndex ?? tr.startIndex);
+      if (!Number.isInteger(rs) || !Number.isInteger(re) || rs < 0 || re < rs || re >= working.length) {
+        throw new Error(`template-map 中 tableReplacements 区间越界: [${tr.startIndex}, ${tr.endIndex}]`);
+      }
+      for (let k = rs; k <= re; k++) {
+        if (working[k].hasSectPr) {
+          throw new Error(`template-map 中 tableReplacements 区间 [${rs}, ${re}] 包含分节符节点 ${k}`);
+        }
+      }
+      tableReplaceMap.set(rs, buildCoverTableXml(tr));
+      for (let k = rs + 1; k <= re; k++) {
+        tableSkipSet.add(k);
+      }
     }
   }
 
@@ -1498,7 +1625,11 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
       if (working[i].tag === "w:sectPr") finalXmlList.push(working[i].xml);
       continue;
     }
-    if (removeSet.has(i)) continue;
+    if (removeSet.has(i) || tableSkipSet.has(i)) continue;
+    if (tableReplaceMap.has(i)) {
+      finalXmlList.push(tableReplaceMap.get(i));
+      continue;
+    }
     finalXmlList.push(working[i].xml);
   }
   if (!inserted) {
