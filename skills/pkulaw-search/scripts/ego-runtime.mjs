@@ -200,6 +200,7 @@ export function loadTargetsFromOpts(urls = [], urlsFile = null, { allowPartial =
   }
 
   if (skippedCount > 0) {
+    upstreamStatus.upstreamIncomplete = true;
     upstreamStatus.reasons.push(`skipped_missing_url_${skippedCount}`);
   }
 
@@ -731,6 +732,48 @@ export function terminateAllActiveChildren() {
   }
 }
 
+export async function terminateAllActiveChildrenAndWait(maxWaitMs = 1500) {
+  const children = [...activeChildProcesses];
+  if (children.length === 0) return;
+  const waiters = children.map(
+    (child) =>
+      new Promise((resolve) => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        child.once("exit", done);
+        child.once("close", done);
+        terminateChildTree(child);
+        setTimeout(() => {
+          if (!settled && child.pid) {
+            try {
+              if (process.platform === "win32") {
+                spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+              } else {
+                try {
+                  process.kill(-child.pid, "SIGKILL");
+                } catch {
+                  child.kill("SIGKILL");
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+          setTimeout(done, 150);
+        }, Math.max(300, maxWaitMs - 200));
+      }),
+  );
+  await Promise.all(waiters);
+}
+
 export function execEgoBrowser(binInfo, args, options = {}) {
   const timeoutMs = Number(options.timeout) || 0;
   const maxBuffer = Number(options.maxBuffer) || 20 * 1024 * 1024;
@@ -1092,15 +1135,29 @@ function decodeTextBufferSmart(buf) {
 function detectInterceptText(text) {
   const sample = String(text || "");
   if (!sample.trim()) return "文件内容为空";
+  const trimmed = sample.trim();
   const lower = sample.toLowerCase();
+  if (/^\s*\{[\s\S]*\}\s*$/.test(trimmed) && trimmed.length < 32768) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const errKeys = ["error", "errcode", "errorCode", "code", "status", "msg", "message", "success"];
+        if (errKeys.some((k) => k in obj)) {
+          return "返回为 JSON 接口响应而非正文文档";
+        }
+      }
+    } catch {
+      // ignore non-json
+    }
+  }
   const isHtmlDoc = /<!doctype\s+html|<html[\s>]/i.test(sample.slice(0, 4096));
-  const loginOrGateRe = /(用户登录|机构登录|请先登录|请登录后|账号登录|扫码登录|安全验证|人机验证|滑动拼图|无下载权限|暂无下载权限|购买全文|订购该库|访问过于频繁|操作过于频繁|请求过于频繁|今日.{0,8}(上限|次数)|403\s+forbidden|404\s+not\s+found|502\s+bad\s+gateway|429\s+too\s+many\s+requests|too\s+many\s+requests)/i;
+  const loginOrGateRe = /(用户登录|机构登录|请先登录|请登录后|账号登录|扫码登录|登录过期|登录已失效|未登录|安全验证|人机验证|滑动拼图|无下载权限|暂无下载权限|购买全文|订购该库|访问过于频繁|操作过于频繁|请求过于频繁|今日.{0,8}(上限|次数)|系统错误|服务器错误|系统异常|页面不存在|服务暂不可用|401\s+unauthorized|403\s+forbidden|404\s+not\s+found|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|429\s+too\s+many\s+requests|too\s+many\s+requests)/i;
   const match = sample.match(loginOrGateRe);
   if (match) {
     if (isHtmlDoc || sample.length < 4000) {
       return "疑似登录/权限/错误拦截响应：" + match[0];
     }
-    if (/<title[^>]*>[^<]*(登录|验证|错误|403|404|429|502|受限|提示)[^<]*<\/title>/i.test(sample.slice(0, 8192))) {
+    if (/<title[^>]*>[^<]*(登录|验证|错误|异常|401|403|404|429|500|502|503|受限|提示)[^<]*<\/title>/i.test(sample.slice(0, 8192))) {
       return "页面标题显示为登录/错误拦截页";
     }
   }
@@ -1166,14 +1223,17 @@ async function verifyDownloadedFile(fsMod, filePath, format) {
     if (intercept) {
       return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "intercept_page", error: "文档验真失败：" + intercept };
     }
-    const isMhtmlOrHtml = /MIME-Version:|Content-Type:\s*multipart\/related|<!doctype\s+html|<html[\s>]|<w:WordDocument/i.test(fullText.slice(0, 4096));
-    if (isMhtmlOrHtml) {
-      return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "html_or_mhtml_doc" };
+    const isWordMhtml = /MIME-Version:|Content-Type:\s*multipart\/related|<w:WordDocument|xmlns:w=["']urn:schemas-microsoft-com:office:word["']|mso-style-name/i.test(fullText.slice(0, 8192));
+    if (isWordMhtml) {
+      return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "word_mhtml_doc" };
+    }
+    if (/<!doctype\s+html|<html[\s>]/i.test(fullText.slice(0, 4096))) {
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "plain_html_not_word", error: "文档验真失败：返回为普通 HTML 网页而非 Word 文档" };
     }
     if (fmt === "pure" && fullText.trim().length > 0) {
       return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "pure_text" };
     }
-    return { ok: true, formatVerified: false, contentVerified: false, manualCheckRequired: true, sizeBytes: st.size, detectedType: "unrecognized_text_doc" };
+    return { ok: false, formatVerified: false, contentVerified: false, manualCheckRequired: true, sizeBytes: st.size, detectedType: "unrecognized_text_doc", error: "文档验真失败：无法确认文件属于有效 Word 或 WPS 文档" };
   }
 
   if (fmt === "txt") {
@@ -1206,7 +1266,7 @@ async function commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, { 
   const base = pathMod.basename(targetPath, ext);
   await fsMod.mkdir(dir, { recursive: true });
 
-  if (overwrite) {
+  if (overwrite && !allowAutoRename) {
     await fsMod.rename(tempPath, targetPath);
     return { ok: true, savedPath: targetPath };
   }
@@ -1941,10 +2001,16 @@ export async function acquireSiteRateGuard(
     }
   };
 
-  const onSignal = (sig) => {
-    terminateAllActiveChildren();
-    releaseLockFile();
-    process.exit(sig === "SIGINT" ? 130 : 143);
+  let shuttingDown = false;
+  const onSignal = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await terminateAllActiveChildrenAndWait(1500);
+    } finally {
+      releaseLockFile();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    }
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);

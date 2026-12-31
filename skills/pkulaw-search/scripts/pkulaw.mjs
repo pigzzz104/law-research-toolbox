@@ -5,6 +5,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acquireSiteRateGuard,
   buildLegalRis,
@@ -214,7 +215,7 @@ export function parsePkulawJudgmentSections(fullText) {
   const raw = String(fullText || "").trim();
   const bodyPresent = raw.length > 0;
   const previewGateRe = /(开通VIP查看全文|购买VIP查看全文|暂无查看权限|无权查看全文|请登录后查看完整内容|登录后查看完整正文|仅展示部分内容)/;
-  const truncatedPreview = previewGateRe.test(raw) && raw.length < 1500;
+  const truncatedPreview = previewGateRe.test(raw);
   const fullTextUsable = bodyPresent && !truncatedPreview;
   if (!bodyPresent) {
     return {
@@ -232,25 +233,26 @@ export function parsePkulawJudgmentSections(fullText) {
 
   const lines = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
   const viewStartRe = /^(本院认为|本院再审认为|本院经审查认为|经审查，本院认为|本院经审理认为)/;
-  const lowerQuoteRe = /(一审法院认为|原审法院认为|原审认为|原判决认为|原裁定认为)/;
+  const lowerQuoteStartRe = /^(?:一审法院认为|原审法院认为|原审认为|原判决认为|原裁定认为)/;
   const holdingRe = /(判决如下|裁定如下|决定如下|调解协议如下)[：:]?/;
   const signatureRe = /^(?:审\s*判\s*长|审\s*判\s*员|代理审判员|人民陪审员|书\s*记\s*员|法\s*官\s*助\s*理)(?:[\s：:]|$)|^[二〇零一二三四五六七八九十○Ｏ0-9]{4}年[一二三四五六七八九十0-9]{1,2}月[一二三四五六七八九十0-9]{1,3}日$|^附[：:]\s*相关法律条文/;
 
   const viewCandidates = [];
   for (let idx = 0; idx < lines.length; idx++) {
-    if (viewStartRe.test(lines[idx]) && !lowerQuoteRe.test(lines[idx].slice(0, 20))) {
+    if (viewStartRe.test(lines[idx]) && !lowerQuoteStartRe.test(lines[idx])) {
       viewCandidates.push(idx);
     }
   }
   const courtViewIdx = viewCandidates.length > 0 ? viewCandidates[viewCandidates.length - 1] : -1;
 
   const holdingCandidates = [];
-  const searchFrom = courtViewIdx >= 0 ? courtViewIdx : 0;
-  for (let idx = searchFrom; idx < lines.length; idx++) {
-    const m = lines[idx].match(holdingRe);
-    if (m) holdingCandidates.push({ idx, offset: m.index ?? 0 });
+  if (courtViewIdx >= 0) {
+    for (let idx = courtViewIdx; idx < lines.length; idx++) {
+      const m = lines[idx].match(holdingRe);
+      if (m) holdingCandidates.push({ idx, offset: m.index ?? 0 });
+    }
   }
-  const chosenHolding = holdingCandidates.length > 0 ? holdingCandidates[0] : null;
+  const chosenHolding = holdingCandidates.length > 0 ? holdingCandidates[holdingCandidates.length - 1] : null;
   const boundaryAmbiguous = viewCandidates.length > 1 || holdingCandidates.length > 1;
 
   let courtView = null;
@@ -375,7 +377,7 @@ async function detectAuthAndCaptcha(page) {
     } catch {}
 
     const strictRateRe = /(访问过于频繁|操作过于频繁|请求过于频繁|查询过于频繁|点击过于频繁|请稍后再试|触发.{0,4}风控|异常访问|流量异常|访问受限|账号.{0,6}受限|IP.{0,6}受限|今日.{0,10}(上限|次数)|浏览次数已达上限|下载次数已达上限|检索次数已达上限|too many requests|http\s*429|429\s+too\s+many)/i;
-    const titleRateRe = /(429|too many requests|访问受限|访问过于频繁|操作过于频繁)/i;
+    const titleRateRe = /(http\s*429|429\s+too\s+many|too many requests|访问受限|访问过于频繁|操作过于频繁|请求过于频繁)/i;
     const urlRateLimited = /\/(429|limit|forbidden|waf|anti)(\/|$|\?)/i.test(url);
     const titleMatch = title.match(titleRateRe);
     const modalMatch = modalText.match(strictRateRe);
@@ -647,9 +649,9 @@ async function gotoResultPage(page, pageNum) {
     if (verify.actualPage !== null && verify.actualPage !== pageNum) {
       ok.paged = false;
       ok.reason = "翻页后激活页码为 " + verify.actualPage + "，未到达目标页 " + pageNum;
-    } else if (beforeFirst && verify.firstTitle && beforeFirst === verify.firstTitle && verify.actualPage !== pageNum) {
+    } else if (beforeFirst && verify.firstTitle && beforeFirst === verify.firstTitle) {
       ok.paged = false;
-      ok.reason = "翻页后结果列表未刷新";
+      ok.reason = "翻页后结果列表首条未刷新，可能仍停留在上一页数据";
     }
   }
   return ok;
@@ -963,11 +965,11 @@ async function main() {
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
           let closedNow = false;
-          if (afterAuth.captchaRequired) await task.handOff();
+          if (afterAuth.captchaRequired || afterAuth.onLoginPage) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
           const incomplete = failedFilters.length > 0;
           emitResult({
-            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !incomplete,
+            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !afterAuth.onLoginPage && !incomplete,
             incomplete,
             failedFilters: incomplete ? failedFilters : undefined,
             spaceId: task.spaceId,
@@ -980,7 +982,9 @@ async function main() {
               ? "FALLBACK_TO_YUANDIAN"
               : afterAuth.captchaRequired
                 ? "USER_SOLVE_CAPTCHA"
-                : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
+                : afterAuth.onLoginPage
+                  ? "USER_MANUAL_LOGIN"
+                  : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
             fallbackRecommended: afterAuth.rateLimited || afterAuth.captchaRequired ? "yuandian" : undefined,
             message: afterAuth.rateLimited
               ? "检索过程中触发北大法宝限流风控（" + (afterAuth.rateLimitSignal || "访问过于频繁") + "），请立即回退至元典智库。"
@@ -1149,11 +1153,11 @@ async function main() {
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
           let closedNow = false;
-          if (afterAuth.captchaRequired) await task.handOff();
+          if (afterAuth.captchaRequired || afterAuth.onLoginPage) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
           const incomplete = failedFilters.length > 0;
           emitResult({
-            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !incomplete,
+            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !afterAuth.onLoginPage && !incomplete,
             incomplete,
             failedFilters: incomplete ? failedFilters : undefined,
             spaceId: task.spaceId,
@@ -1166,7 +1170,9 @@ async function main() {
               ? "FALLBACK_TO_YUANDIAN"
               : afterAuth.captchaRequired
                 ? "USER_SOLVE_CAPTCHA"
-                : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
+                : afterAuth.onLoginPage
+                  ? "USER_MANUAL_LOGIN"
+                  : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
             fallbackRecommended: afterAuth.rateLimited || afterAuth.captchaRequired ? "yuandian" : undefined,
             message: afterAuth.rateLimited
               ? "高级检索过程中触发北大法宝限流风控（" + (afterAuth.rateLimitSignal || "访问过于频繁") + "），请立即回退至元典智库。"
@@ -1423,7 +1429,7 @@ async function main() {
               continue;
             }
             const committed = await commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, {
-              overwrite: PAYLOAD.overwrite,
+              overwrite: isSingleOut && PAYLOAD.overwrite,
               allowAutoRename: !isSingleOut,
             });
             if (!committed.ok) {
@@ -1528,7 +1534,15 @@ async function main() {
   if (!result?.ok) process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
+if (isEntry) {
   main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
     process.exit(1);

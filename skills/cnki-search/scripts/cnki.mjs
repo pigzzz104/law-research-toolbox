@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acquireSiteRateGuard,
   clearSiteCooldown,
@@ -172,32 +173,53 @@ function formatAuthorsForLaw(authors) {
   return list.slice(0, 3).join("、") + "等";
 }
 
+function formatInnerBookTitles(title) {
+  return String(title || "").replace(/《/g, "〈").replace(/》/g, "〉");
+}
+
 function detectDocumentCategory(item) {
   const url = String(item.url || item.href || "");
-  const dbParam = (url.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i)?.[1] || item.dbCode || "").toUpperCase();
-  const typeHint = [item.dbType, item.docType, item.degreeType, item.degree, item.topTip].filter(Boolean).join(" ");
+  const dbCodeMatch = url.match(/[?&](?:dbcode|DbCode)=([^&]+)/i);
+  const dbNameMatch = url.match(/[?&](?:dbname|DbName)=([^&]+)/i);
+  const dbParam = (dbCodeMatch?.[1] || dbNameMatch?.[1] || item.dbCode || "").toUpperCase();
+  const explicitDegree = [item.degreeType, item.degree, item.dbType, item.docType].filter(Boolean).join(" ");
 
-  if (/CDFD/i.test(dbParam) || /博士/.test(typeHint)) {
+  if (/^CDFD/i.test(dbParam)) {
     return { isThesis: true, docCategory: "doctor", degreeLabel: "博士学位论文", bibType: "phdthesis" };
   }
-  if (/CMFD/i.test(dbParam) || /硕士/.test(typeHint)) {
+  if (/^CMFD/i.test(dbParam)) {
     return { isThesis: true, docCategory: "master", degreeLabel: "硕士学位论文", bibType: "mastersthesis" };
   }
-  if (/学位论文/.test(typeHint) || item.degreeUnit || (item.school && !item.journal)) {
-    return { isThesis: true, docCategory: "thesis_unknown", degreeLabel: "[学位类型待核]学位论文", bibType: "misc" };
-  }
-  if (/CJFD|CJFQ|CJFN/i.test(dbParam) || /期刊/.test(typeHint) || item.journal || parseIssueMeta(item.topTip, item.date || item.year).issue) {
+  if (/^(CJFD|CJFQ|CJFN)/i.test(dbParam)) {
     return { isThesis: false, docCategory: "journal", degreeLabel: "", bibType: "article" };
   }
-  return { isThesis: false, docCategory: "unknown", degreeLabel: "", bibType: "article" };
+  if (/^(CCND|CPFD|IPFD)/i.test(dbParam)) {
+    return { isThesis: false, docCategory: "unknown", degreeLabel: "", bibType: "misc" };
+  }
+  if (/博士/.test(explicitDegree)) {
+    return { isThesis: true, docCategory: "doctor", degreeLabel: "博士学位论文", bibType: "phdthesis" };
+  }
+  if (/硕士/.test(explicitDegree)) {
+    return { isThesis: true, docCategory: "master", degreeLabel: "硕士学位论文", bibType: "mastersthesis" };
+  }
+  if (/学位论文/.test(explicitDegree) || item.degreeUnit || (item.school && !item.journal)) {
+    return { isThesis: true, docCategory: "thesis_unknown", degreeLabel: "[学位类型待核]学位论文", bibType: "misc" };
+  }
+  if (/期刊/.test(explicitDegree) || item.journal || parseIssueMeta(item.topTip, item.date || item.year).issue) {
+    return { isThesis: false, docCategory: "journal", degreeLabel: "", bibType: "article" };
+  }
+  return { isThesis: false, docCategory: "unknown", degreeLabel: "", bibType: "misc" };
 }
 
 function extractCnkiStableId(item) {
   const rawUrl = String(item.url || item.href || item.requestedUrl || "");
   const fnMatch = rawUrl.match(/[?&](?:filename|FileName)=([^&]+)/i);
-  const dbMatch = rawUrl.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i);
+  const dbCodeMatch = rawUrl.match(/[?&](?:dbcode|DbCode)=([^&]+)/i);
+  const dbNameMatch = rawUrl.match(/[?&](?:dbname|DbName)=([^&]+)/i);
   if (!fnMatch) return "";
-  return `${(dbMatch?.[1] || item.dbCode || "").toUpperCase()}:${fnMatch[1].toUpperCase()}`;
+  const rawDb = (dbCodeMatch?.[1] || dbNameMatch?.[1] || item.dbCode || "").toUpperCase();
+  const normDb = rawDb.replace(/^(CJFD|CDFD|CMFD|CCND|CPFD).*$/, "$1");
+  return `${normDb}:${fnMatch[1].toUpperCase()}`;
 }
 
 export function analyzeAndBuildItem(item, index = 1, { gbtVersion = "2015", lawStyle = "clsci" } = {}) {
@@ -219,6 +241,7 @@ export function analyzeAndBuildItem(item, index = 1, { gbtVersion = "2015", lawS
   if (isThesis ? !school : !journal) missingFields.push(isThesis ? "school" : "journal");
   if (!year) missingFields.push("year");
   if (cat.docCategory === "thesis_unknown") missingFields.push("degreeType");
+  if (cat.docCategory === "unknown") missingFields.push("unsupportedDocCategory");
   if (item.identityMismatch) missingFields.push("identityMismatch");
   const completeness = {
     ok: missingFields.length === 0,
@@ -227,15 +250,16 @@ export function analyzeAndBuildItem(item, index = 1, { gbtVersion = "2015", lawS
 
   let gbt = "";
   let lawFootnote = "";
+  const safeLawTitle = title ? formatInnerBookTitles(title) : "[缺题名]";
   if (isThesis) {
     gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title || "[缺题名]"}[D]. ${school || "[缺学位授予单位]"}, ${year || "[缺年份]"}.`;
-    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title || "[缺题名]"}》，${school || "[缺学位授予单位]"}${year || "[缺年份]"}年${cat.degreeLabel}，第[待核引文页]页。`;
+    lawFootnote = `${formatAuthorsForLaw(authors)}：《${safeLawTitle}》，${school || "[缺学位授予单位]"}${year || "[缺年份]"}年${cat.degreeLabel}，第[待核引文页]页。`;
   } else {
     const volIssue = volume && issue ? `${volume}(${issue})` : issue ? `(${issue})` : volume;
     const pagePart = pages ? `: ${pages}` : "";
     gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title || "[缺题名]"}[J]. ${journal || "[缺刊名]"}, ${year || "[缺年份]"}${volIssue ? ", " + volIssue : ""}${pagePart}.`;
     const journalPrefix = lawStyle === "faxuejia" ? "载《" : "《";
-    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title || "[缺题名]"}》，${journalPrefix}${journal || "[缺刊名]"}》${year || "[缺年份]"}年${issue ? "第" + issue + "期" : ""}，第[待核引文页]页。`;
+    lawFootnote = `${formatAuthorsForLaw(authors)}：《${safeLawTitle}》，${journalPrefix}${journal || "[缺刊名]"}》${year || "[缺年份]"}年${issue ? "第" + issue + "期" : ""}，第[待核引文页]页。`;
   }
 
   const yearNum = year && /^\d{4}$/.test(year) ? Number(year) : null;
@@ -542,7 +566,19 @@ async function main() {
       }
       const probe = analyzeAndBuildItem(it, 1, { gbtVersion, lawStyle });
       const key = probe.dedupeKey;
-      if (seenKeys.has(key)) continue;
+      if (seenKeys.has(key)) {
+        const prevIdx = deduped.findIndex((x) => analyzeAndBuildItem(x, 1, { gbtVersion, lawStyle }).dedupeKey === key);
+        if (prevIdx >= 0) {
+          const prevProbe = analyzeAndBuildItem(deduped[prevIdx], 1, { gbtVersion, lawStyle });
+          if (
+            (!prevProbe.completeness.ok && probe.completeness.ok) ||
+            (probe.completeness.missingFields.length < prevProbe.completeness.missingFields.length && !it.identityMismatch)
+          ) {
+            deduped[prevIdx] = it;
+          }
+        }
+        continue;
+      }
       seenKeys.add(key);
 
       if (titleGroups.has(titleClean)) {
@@ -980,9 +1016,9 @@ async function main() {
               if (pageCheck.actualPage !== null && pageCheck.actualPage !== PAYLOAD.pageNum) {
                 pageRes.paged = false;
                 pageRes.reason = "翻页后激活页码为 " + pageCheck.actualPage + "，未匹配目标页 " + PAYLOAD.pageNum;
-              } else if (beforeFirst && pageCheck.firstTitle && beforeFirst === pageCheck.firstTitle && pageCheck.actualPage !== PAYLOAD.pageNum) {
+              } else if (beforeFirst && pageCheck.firstTitle && beforeFirst === pageCheck.firstTitle) {
                 pageRes.paged = false;
-                pageRes.reason = "翻页后结果列表未刷新";
+                pageRes.reason = "翻页后结果列表首条未刷新，可能仍停留在上一页数据";
               }
             }
             if (!pageRes.paged) failedFilters.push({ stage: "page", requested: PAYLOAD.pageNum, ...pageRes });
@@ -1208,8 +1244,12 @@ async function main() {
       }
       if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
       if (Array.isArray(result.items)) {
+        const gbtVersion = String(opts["gbt-version"] || "2015").trim();
+        const lawStyle = String(opts["law-style"] || "clsci").trim().toLowerCase();
+        if (!["2015", "2025"].includes(gbtVersion)) throw new Error(`不支持的 --gbt-version: ${gbtVersion}`);
+        if (!["clsci", "faxuejia"].includes(lawStyle)) throw new Error(`不支持的 --law-style: ${lawStyle}`);
         result.items = result.items.map((it, idx) => {
-          const built = analyzeAndBuildItem(it, idx + 1);
+          const built = analyzeAndBuildItem(it, idx + 1, { gbtVersion, lawStyle });
           return {
             ...it,
             ...built,
@@ -1275,8 +1315,13 @@ async function main() {
             return cards;
           }, { targetName: PAYLOAD.name, targetIssn: PAYLOAD.targetIssn, targetCn: PAYLOAD.targetCn });
 
-          const idMatches = list.filter((c) => (PAYLOAD.targetIssn && c.issnMatch) || (PAYLOAD.targetCn && c.cnMatch));
-          const exactMatches = idMatches.length > 0 ? idMatches : list.filter((c) => c.exactTitle);
+          const hasExplicitId = Boolean(PAYLOAD.targetIssn || PAYLOAD.targetCn);
+          const idMatches = list.filter((c) => {
+            if (PAYLOAD.targetIssn && !c.issnMatch) return false;
+            if (PAYLOAD.targetCn && !c.cnMatch) return false;
+            return hasExplicitId;
+          });
+          const exactMatches = hasExplicitId ? idMatches : list.filter((c) => c.exactTitle);
           const uniqueExact = exactMatches.length === 1 ? exactMatches[0] : null;
 
           let detail = null;
@@ -1500,7 +1545,7 @@ async function main() {
               continue;
             }
             const committed = await commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, {
-              overwrite: PAYLOAD.overwrite,
+              overwrite: isSingleOut && PAYLOAD.overwrite,
               allowAutoRename: !isSingleOut,
             });
             if (!committed.ok) {
@@ -1592,7 +1637,15 @@ async function main() {
   if (!result?.ok) process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
+if (isEntry) {
   main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
     process.exit(1);

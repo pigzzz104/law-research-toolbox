@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const USAGE = `法学论文 Word 文档导出器 (export-docx.mjs)
@@ -20,7 +21,7 @@ const USAGE = `法学论文 Word 文档导出器 (export-docx.mjs)
   --footnote-fmt <fmt>         脚注编号样式: circle 带圈数字或 decimal 阿拉伯数字
   --style-config <file.json>   自定义字号、字体、行距与页边距的 JSON 配置文件
   --header-text <text>         可选页眉文字，journal 默认空，thesis 默认论文主标题
-  --allow-draft                允许导出含 [待核验] 或 [待核引文页] 标记的草稿版本
+  --allow-draft                允许导出含待核验或待核引文页标记的草稿版本
   --overwrite                  目标 .docx 已存在时显式允许覆盖
   --json                       以 JSON 格式输出导出摘要
   --help                       显示帮助信息
@@ -82,15 +83,52 @@ const PRESETS = {
 };
 
 const FAKE_SUPERSCRIPT_RE = /[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g;
-const PENDING_MARKER_RE = /\[待核验(?:[：:][^\]]*)?\]|第\[待核引文页\]页/g;
+const PENDING_MARKER_RE = /\[待核验(?:[：:][^\]]*)?\]|\[待核引文页\]/g;
+const XML_INVALID_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
+
+export function decodeBufferSmart(buf) {
+  if (!Buffer.isBuffer(buf)) return String(buf ?? "");
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString("utf16le");
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString("utf8");
+  }
+  return buf.toString("utf8");
+}
 
 function xmlEscape(str) {
   return String(str ?? "")
+    .replace(XML_INVALID_CTRL_RE, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+function joinSoftLines(lines) {
+  let out = "";
+  for (const part of lines) {
+    const cur = String(part || "").trim();
+    if (!cur) continue;
+    if (!out) {
+      out = cur;
+    } else if (/[A-Za-z0-9,.;:!?)]$/.test(out) || /^[A-Za-z0-9(]/.test(cur)) {
+      out += ` ${cur}`;
+    } else {
+      out += cur;
+    }
+  }
+  return out;
 }
 
 function makeCrc32Table() {
@@ -182,15 +220,40 @@ function isTableSeparatorLine(line) {
   return /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
 }
 
-function splitTableRow(line) {
-  let trimmed = line.trim();
+export function splitTableRow(line) {
+  let trimmed = String(line || "").trim();
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
-  const rawLines = String(markdown || "").split(/\r?\n/);
+  const sanitized = String(markdown || "").replace(XML_INVALID_CTRL_RE, "");
+  const rawLines = sanitized.split(/\r?\n/);
   const errors = [];
   const warnings = [];
   const pendingMarkers = [];
@@ -233,7 +296,6 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       continue;
     }
 
-    // 缩进 2 空格以上视为上一条脚注续行
     if (currentDefKey && /^\s{2,}\S/.test(line)) {
       const entry = footnoteDefs.get(currentDefKey);
       entry.text = `${entry.text} ${line.trim()}`.trim();
@@ -249,6 +311,12 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
     bodyLines.push({ lineNo, text: line, inFence: false });
   }
 
+  for (const [key, def] of footnoteDefs) {
+    if (!def.text.trim()) {
+      errors.push(`第 ${def.lineNo} 行脚注定义 [^${key}] 内容为空`);
+    }
+  }
+
   if (pendingMarkers.length > 0 && !allowDraft) {
     errors.push(
       `发现 ${pendingMarkers.length} 处未核验占位标记，如 ${pendingMarkers[0].marker}，正式导出已阻断；如需导出草稿请传入 --allow-draft`,
@@ -260,6 +328,7 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
   const keyToWordId = new Map();
   let titleText = "";
   let inReferencesSection = false;
+  let footnoteRenumbered = false;
 
   const registerFootnoteRefs = (text, lineNo) => {
     const re = /\[\^([^\]]+)\]/g;
@@ -270,10 +339,16 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
         errors.push(`第 ${lineNo} 行正文脚注角标 [^${key}] 缺少对应脚注定义`);
         continue;
       }
-      if (!keyToWordId.has(key)) {
-        referencedKeys.push(key);
-        keyToWordId.set(key, referencedKeys.length);
+      if (keyToWordId.has(key)) {
+        errors.push(`第 ${lineNo} 行正文重复引用了同一脚注角标 [^${key}]，请为每次引用分配独立编号`);
+        continue;
       }
+      referencedKeys.push(key);
+      const assignedId = referencedKeys.length;
+      if (String(assignedId) !== key) {
+        footnoteRenumbered = true;
+      }
+      keyToWordId.set(key, assignedId);
     }
   };
 
@@ -300,7 +375,7 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
         titleText = text;
         blocks.push({ type: "title", text, lineNo: cur.lineNo });
       } else {
-        inReferencesSection = /参考文献/.test(text);
+        inReferencesSection = /参考文献|GB\/T\s*7714/i.test(text);
         if (/^(?:脚\s*注|注\s*释)$/.test(text)) {
           idx += 1;
           continue;
@@ -325,7 +400,6 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       continue;
     }
 
-    // 解析 Markdown 表格并渲染为法学标准三线表
     if (
       trimmed.includes("|") &&
       idx + 1 < bodyLines.length &&
@@ -339,6 +413,9 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
         const rText = bodyLines[idx].text.trim();
         if (!rText || !rText.includes("|")) break;
         const cells = splitTableRow(rText);
+        if (cells.length !== header.length) {
+          errors.push(`第 ${bodyLines[idx].lineNo} 行表格列数与表头不一致：表头 ${header.length} 列，该行 ${cells.length} 列`);
+        }
         for (const c of cells) registerFootnoteRefs(c, bodyLines[idx].lineNo);
         rows.push(cells);
         idx += 1;
@@ -347,7 +424,6 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       continue;
     }
 
-    // 解析法条或原文引用块
     if (/^\s*>\s?/.test(cur.text)) {
       const qLines = [];
       const startLine = cur.lineNo;
@@ -365,7 +441,6 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       continue;
     }
 
-    // 参考文献小节下按悬挂缩进渲染顺序编码条目
     if (inReferencesSection && /^\s*\[\d+\]\s*/.test(trimmed)) {
       blocks.push({ type: "bibliography", text: trimmed, lineNo: cur.lineNo });
       idx += 1;
@@ -387,7 +462,6 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       continue;
     }
 
-    // 合并连续普通正文行
     const pLines = [];
     const startLine = cur.lineNo;
     while (idx < bodyLines.length) {
@@ -410,7 +484,7 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
       idx += 1;
     }
     if (pLines.length > 0) {
-      blocks.push({ type: "paragraph", text: pLines.join(""), lineNo: startLine });
+      blocks.push({ type: "paragraph", text: joinSoftLines(pLines), lineNo: startLine });
     }
   }
 
@@ -426,6 +500,15 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
     text: footnoteDefs.get(key).text,
   }));
 
+  if (footnoteRenumbered) {
+    const hasCrossRef = orderedFootnotes.some((f) => /同前注/.test(f.text));
+    if (hasCrossRef) {
+      errors.push("正文脚注序号存在跳号或错序，且脚注含“同前注”交叉引用，请先按 1..N 顺排编号后再导出以防错指");
+    } else {
+      warnings.push("正文脚注标识已按首次出现顺序重排为 1..N");
+    }
+  }
+
   return {
     title: titleText,
     blocks,
@@ -437,52 +520,110 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
   };
 }
 
-function renderInlineRuns(text, keyToWordId, { boldDefault = false, italicDefault = false, sizeHalfPt = null, eastAsiaFont = null } = {}) {
-  const tokenRe = /(\[\^[^\]]+\]|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
-  const parts = String(text || "").split(tokenRe);
+function renderInlineRuns(
+  text,
+  keyToWordId,
+  { boldDefault = false, italicDefault = false, sizeHalfPt = null, eastAsiaFont = null, renderedFnIds = null } = {},
+) {
+  const s = String(text || "");
   const runs = [];
+  let i = 0;
+  let buf = "";
 
-  for (const part of parts) {
-    if (!part) continue;
-    const fnMatch = part.match(/^\[\^([^\]]+)\]$/);
-    if (fnMatch) {
-      const id = keyToWordId.get(fnMatch[1].trim());
-      if (id !== undefined) {
-        runs.push(
-          `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="${id}"/></w:r>`,
-        );
-      }
-      continue;
-    }
-
-    let content = part;
-    let isBold = boldDefault;
-    let isItalic = italicDefault;
-    if (/^\*\*[^*]+\*\*$/.test(part)) {
-      content = part.slice(2, -2);
-      isBold = true;
-    } else if (/^\*[^*]+\*$/.test(part)) {
-      content = part.slice(1, -1);
-      isItalic = true;
-    } else if (/^`[^`]+`$/.test(part)) {
-      content = part.slice(1, -1);
-    }
-
+  const flushBuf = () => {
+    if (!buf) return;
     const rPrItems = [];
     if (eastAsiaFont) {
       rPrItems.push(`<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="${xmlEscape(eastAsiaFont)}"/>`);
     }
-    if (isBold) rPrItems.push("<w:b/><w:bCs/>");
-    if (isItalic) rPrItems.push("<w:i/><w:iCs/>");
+    if (boldDefault) rPrItems.push("<w:b/><w:bCs/>");
+    if (italicDefault) rPrItems.push("<w:i/><w:iCs/>");
     if (sizeHalfPt) rPrItems.push(`<w:sz w:val="${sizeHalfPt}"/><w:szCs w:val="${sizeHalfPt}"/>`);
     const rPr = rPrItems.length > 0 ? `<w:rPr>${rPrItems.join("")}</w:rPr>` : "";
-    runs.push(`<w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(content)}</w:t></w:r>`);
-  }
+    runs.push(`<w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(buf)}</w:t></w:r>`);
+    buf = "";
+  };
 
+  while (i < s.length) {
+    // 脚注引用 [^key]
+    if (s[i] === "[" && s[i + 1] === "^") {
+      const end = s.indexOf("]", i + 2);
+      if (end > i + 2) {
+        const key = s.slice(i + 2, end).trim();
+        const id = keyToWordId.get(key);
+        if (id !== undefined) {
+          flushBuf();
+          if (renderedFnIds) renderedFnIds.add(id);
+          runs.push(
+            `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="${id}"/></w:r>`,
+          );
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+
+    // 加粗 **...** 支持内部嵌套脚注或斜体
+    if (s[i] === "*" && s[i + 1] === "*") {
+      const end = s.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flushBuf();
+        const inner = s.slice(i + 2, end);
+        runs.push(
+          renderInlineRuns(inner, keyToWordId, {
+            boldDefault: true,
+            italicDefault,
+            sizeHalfPt,
+            eastAsiaFont,
+            renderedFnIds,
+          }),
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 斜体 *...* 支持内部嵌套脚注
+    if (s[i] === "*" && s[i + 1] !== "*") {
+      const end = s.indexOf("*", i + 1);
+      if (end > i + 1) {
+        flushBuf();
+        const inner = s.slice(i + 1, end);
+        runs.push(
+          renderInlineRuns(inner, keyToWordId, {
+            boldDefault,
+            italicDefault: true,
+            sizeHalfPt,
+            eastAsiaFont,
+            renderedFnIds,
+          }),
+        );
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 行内代码 `...`
+    if (s[i] === "`") {
+      const end = s.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushBuf();
+        const inner = s.slice(i + 1, end);
+        buf += inner;
+        flushBuf();
+        i = end + 1;
+        continue;
+      }
+    }
+
+    buf += s[i];
+    i += 1;
+  }
+  flushBuf();
   return runs.join("");
 }
 
-function buildThreeLineTableXml(block, keyToWordId, cfg) {
+function buildThreeLineTableXml(block, keyToWordId, cfg, renderedFnIds) {
   const colCount = Math.max(block.header.length, ...block.rows.map((r) => r.length), 1);
   const contentWidth = cfg.pageWidthTwips - cfg.marginLeft - cfg.marginRight;
   const colWidth = Math.floor(contentWidth / colCount);
@@ -502,7 +643,7 @@ function buildThreeLineTableXml(block, keyToWordId, cfg) {
     for (let c = 0; c < colCount; c++) {
       const val = cells[c] ?? "";
       tcs.push(
-        `<w:tc><w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:tcBorders>${topBorder}<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>${bottomBorder}<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="${isHeader ? "center" : "left"}"/><w:spacing w:before="60" w:after="60" w:line="260" w:lineRule="auto"/></w:pPr>${renderInlineRuns(val, keyToWordId, { boldDefault: isHeader, sizeHalfPt: cfg.footnoteSizeHalfPt + 2 })}</w:p></w:tc>`,
+        `<w:tc><w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:tcBorders>${topBorder}<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>${bottomBorder}<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="${isHeader ? "center" : "left"}"/><w:spacing w:before="60" w:after="60" w:line="260" w:lineRule="auto"/></w:pPr>${renderInlineRuns(val, keyToWordId, { boldDefault: isHeader, sizeHalfPt: cfg.footnoteSizeHalfPt + 2, renderedFnIds })}</w:p></w:tc>`,
       );
     }
     const trPr = isHeader ? "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" : "<w:trPr><w:cantSplit/></w:trPr>";
@@ -672,7 +813,7 @@ function buildFooterXml(showPageNum, cfg) {
 </w:ftr>`;
 }
 
-function buildDocumentXml(parsed, cfg) {
+function buildDocumentXml(parsed, cfg, renderedFnIds) {
   const numFmt = cfg.footnoteFmt === "decimal" ? "decimal" : "decimalEnclosedCircle";
   const numRestart = cfg.footnoteRestart === "continuous" ? "continuous" : "eachPage";
   const bodyParts = [];
@@ -680,18 +821,19 @@ function buildDocumentXml(parsed, cfg) {
   for (const block of parsed.blocks) {
     if (block.type === "title") {
       bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="PaperTitle"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId)}</w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="PaperTitle"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
       );
     } else if (block.type === "heading") {
       const styleId = `Heading${block.level}`;
       bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId)}</w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
       );
     } else if (block.type === "abstract" || block.type === "keywords") {
       const labelRun = `<w:r><w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.quoteSizeHalfPt}"/><w:szCs w:val="${cfg.quoteSizeHalfPt}"/></w:rPr><w:t xml:space="preserve">${xmlEscape(block.label)}</w:t></w:r>`;
       const contentRuns = renderInlineRuns(block.text, parsed.keyToWordId, {
         sizeHalfPt: cfg.quoteSizeHalfPt,
         eastAsiaFont: cfg.quoteEastAsiaFont,
+        renderedFnIds,
       });
       bodyParts.push(
         `<w:p><w:pPr><w:ind w:left="210" w:right="210" w:firstLineChars="200" w:firstLine="400"/><w:spacing w:before="80" w:after="${block.type === "keywords" ? "200" : "80"}" w:line="280" w:lineRule="auto"/></w:pPr>${labelRun}${contentRuns}</w:p>`,
@@ -699,22 +841,22 @@ function buildDocumentXml(parsed, cfg) {
     } else if (block.type === "quote") {
       for (const qLine of block.lines) {
         bodyParts.push(
-          `<w:p><w:pPr><w:pStyle w:val="StatuteQuote"/></w:pPr>${renderInlineRuns(qLine, parsed.keyToWordId)}</w:p>`,
+          `<w:p><w:pPr><w:pStyle w:val="StatuteQuote"/></w:pPr>${renderInlineRuns(qLine, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
         );
       }
     } else if (block.type === "table") {
-      bodyParts.push(buildThreeLineTableXml(block, parsed.keyToWordId, cfg));
+      bodyParts.push(buildThreeLineTableXml(block, parsed.keyToWordId, cfg, renderedFnIds));
     } else if (block.type === "bibliography") {
       bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId)}</w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
       );
     } else if (block.type === "list_item") {
       bodyParts.push(
-        `<w:p><w:pPr><w:ind w:left="420" w:hanging="210" w:firstLine="0"/></w:pPr>${renderInlineRuns(`${block.prefix}${block.text}`, parsed.keyToWordId)}</w:p>`,
+        `<w:p><w:pPr><w:ind w:left="420" w:hanging="210" w:firstLine="0"/></w:pPr>${renderInlineRuns(`${block.prefix}${block.text}`, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
       );
     } else if (block.type === "paragraph") {
       bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId)}</w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
       );
     }
   }
@@ -767,6 +909,13 @@ export function buildDocxBuffer(markdown, options = {}) {
     throw err;
   }
 
+  const renderedFnIds = new Set();
+  const documentXml = buildDocumentXml(parsed, cfg, renderedFnIds);
+  const missingRendered = parsed.footnotes.filter((f) => !renderedFnIds.has(f.id));
+  if (missingRendered.length > 0) {
+    throw new Error(`内部一致性校验失败：脚注 ${missingRendered.map((f) => `[^${f.key}]`).join(", ")} 未渲染到正文 XML`);
+  }
+
   const headerText =
     options.headerText !== undefined
       ? options.headerText
@@ -804,7 +953,7 @@ export function buildDocxBuffer(markdown, options = {}) {
     { name: "[Content_Types].xml", data: contentTypesXml },
     { name: "_rels/.rels", data: rootRelsXml },
     { name: "word/_rels/document.xml.rels", data: docRelsXml },
-    { name: "word/document.xml", data: buildDocumentXml(parsed, cfg) },
+    { name: "word/document.xml", data: documentXml },
     { name: "word/styles.xml", data: buildStylesXml(cfg) },
     { name: "word/footnotes.xml", data: buildFootnotesXml(parsed.footnotes, cfg) },
     { name: "word/settings.xml", data: buildSettingsXml(cfg) },
@@ -823,6 +972,7 @@ export function buildDocxBuffer(markdown, options = {}) {
       footnoteFmt: cfg.footnoteFmt,
       pendingCount: parsed.pendingMarkers.length,
       draftMode: Boolean(options.allowDraft && parsed.pendingMarkers.length > 0),
+      warnings: parsed.warnings.length > 0 ? parsed.warnings : undefined,
     },
   };
 }
@@ -836,7 +986,7 @@ export function exportMarkdownToDocx(inputPath, outputPath, options = {}) {
   if (fs.existsSync(absOut) && !options.overwrite) {
     throw new Error(`输出文件已存在，默认拒绝覆盖，如需替换请传入 --overwrite: ${absOut}`);
   }
-  const markdown = fs.readFileSync(absIn, "utf8");
+  const markdown = decodeBufferSmart(fs.readFileSync(absIn));
   const { buffer, meta } = buildDocxBuffer(markdown, options);
 
   const outDir = path.dirname(absOut);
@@ -920,7 +1070,7 @@ function main() {
   }
   try {
     const styleConfig = opts.styleConfigPath
-      ? JSON.parse(fs.readFileSync(path.resolve(opts.styleConfigPath), "utf8"))
+      ? JSON.parse(decodeBufferSmart(fs.readFileSync(path.resolve(opts.styleConfigPath))))
       : undefined;
     const res = exportMarkdownToDocx(opts.input, opts.out, {
       preset: opts.preset,
@@ -948,8 +1098,14 @@ function main() {
   }
 }
 
-const isEntry =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
 if (isEntry) {
   main();
 }

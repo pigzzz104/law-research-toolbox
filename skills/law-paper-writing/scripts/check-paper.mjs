@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const USAGE = `法学论文写作去 AI 与合规门禁检查脚本 (check-paper.mjs)
 
@@ -13,12 +14,12 @@ const USAGE = `法学论文写作去 AI 与合规门禁检查脚本 (check-paper
   node check-paper.mjs <file.md | -> [选项]
 
 选项:
-  --scope <mode>         检查范围: all(默认) | body | abstract | citations
-  --cite-mode <mode>     引注检查模式: dual(默认) | clic | gbt7714
-  --cite-style <style>   法学脚注体例: clsci(法学引注手册默认) | faxuejia(允许刊名前加“载”)
-  --gbt-version <ver>    GB/T 7714 版本标签: 2015(默认) | 2025
-  --paper-type <type>    论文类型: doctrinal(教义学默认) | empirical(实证研究，允许摘要保留样本与方法说明)
-  --allow-pending        存在 [待核验] 标记时不视为阻塞项，仅计入统计
+  --scope <mode>         检查范围: all 默认 | body | abstract | citations
+  --cite-mode <mode>     引注检查模式: dual 默认 | clic | gbt7714
+  --cite-style <style>   法学脚注体例: clsci 默认 | faxuejia 允许刊名前加“载”
+  --gbt-version <ver>    GB/T 7714 版本标签: 2015 默认 | 2025
+  --paper-type <type>    论文类型: doctrinal 默认 | empirical 实证研究
+  --allow-pending        存在待核验或待核引文页标记时不视为阻塞项
   --json                 以 JSON 格式输出完整报告
   --help                 显示帮助信息
 `;
@@ -51,9 +52,8 @@ const ALL_PUNCT_RE = /[，。、；：（）“”‘’？！]/g;
 const DOC_NO_PAREN_RE = /（[^）]{1,24}号）/g;
 const LIST_LABEL_RE = /^\s*(?:[-*+]|\d+[.)])\s*[^，。；：\n]{1,16}：/;
 const TABLE_LINE_RE = /^\s*\|/;
-const PENDING_RE = /\[待核验(?:[：:][^\]]*)?\]/g;
-const PENDING_PAGE_RE = /第\[待核引文页\]页/g;
-const FOOTNOTE_DEF_RE = /^\s*(?:\[\^(\d+)\]:|([①②③④⑤⑥⑦⑧⑨⑩]|\d+\.)\s+)(.+)$/;
+const PENDING_RE = /\[待核验(?:[：:][^\]]*)?\]|\[待核引文页\]/g;
+const FOOTNOTE_DEF_RE = /^\s*(?:\[\^(\d+)\]:|([①②③④⑤⑥⑦⑧⑨⑩]|\d+\.)\s+)(.*)$/;
 const FOOTNOTE_REF_RE = /\[\^(\d+)\]/g;
 const FAKE_SUPERSCRIPT_RE = /[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g;
 const GBT_REF_RE = /^\s*\[(\d+)\]\s*(.+)$/;
@@ -67,6 +67,43 @@ const DOC_NO_BAD_PAREN_RE = /[\u4e00-\u9fff]{2,10}[（(](?:19|20)\d{2}[）)]\d+�
 const FOREIGN_BRACKET_RE = /(?:^|[：:，,]\s*)\[[\u4e00-\u9fff]{1,3}\][^\s]/;
 const EN_CITE_PAGE_RE = /[A-Za-z]{3,}.*,\s*(?:19|20)\d{2},\s*pp?\.\s*\d+/;
 const PROTECTED_QUOTE_RE = /“[^”]{10,}”|《[^》]+》/g;
+const ABSTRACT_LEAD_RE = /^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])\s*/;
+const KEYWORD_LEAD_RE = /^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])\s*/;
+
+export function decodeBufferSmart(buf) {
+  if (!Buffer.isBuffer(buf)) return String(buf ?? "");
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString("utf16le");
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString("utf8");
+  }
+  return buf.toString("utf8");
+}
+
+function joinSoftLines(lines) {
+  let out = "";
+  for (const part of lines) {
+    const cur = String(part || "").trim();
+    if (!cur) continue;
+    if (!out) {
+      out = cur;
+    } else if (/[A-Za-z0-9,.;:!?)]$/.test(out) || /^[A-Za-z0-9(]/.test(cur)) {
+      out += ` ${cur}`;
+    } else {
+      out += cur;
+    }
+  }
+  return out;
+}
 
 function makeHit(line, rule, msg, snippet) {
   return {
@@ -127,32 +164,60 @@ function splitSections(lines, allowBareCitations = false) {
     body: [],
     footnotes: [],
     references: [],
+    hasExplicitAbstract: false,
   };
   let mode = "body";
   let inFence = false;
   let seenSectionHeading = false;
   let inIntroOutro = false;
+  let pendingAbsPara = null;
+  let pendingBodyPara = null;
+
+  const flushAbsPara = () => {
+    if (pendingAbsPara && pendingAbsPara.lines.length > 0) {
+      sec.abstract.push([pendingAbsPara.lineNo, joinSoftLines(pendingAbsPara.lines)]);
+    }
+    pendingAbsPara = null;
+  };
+
+  const flushBodyPara = () => {
+    if (pendingBodyPara && pendingBodyPara.lines.length > 0) {
+      sec.body.push([pendingBodyPara.lineNo, pendingBodyPara.tag, joinSoftLines(pendingBodyPara.lines)]);
+    }
+    pendingBodyPara = null;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
     const raw = lines[i];
     const s = raw.trim();
     if (s.startsWith("```")) {
+      flushAbsPara();
+      flushBodyPara();
       inFence = !inFence;
       continue;
     }
     if (inFence) continue;
 
+    if (!s) {
+      flushAbsPara();
+      flushBodyPara();
+      continue;
+    }
+
     const mh = raw.match(HEADING_RE);
     if (mh) {
+      flushAbsPara();
+      flushBodyPara();
       const level = mh[1].length;
       const title = mh[2];
       if (level >= 2) seenSectionHeading = true;
       if (/摘\s*要/.test(title)) {
         mode = "abstract";
-      } else if (/参考文献/.test(title)) {
+        sec.hasExplicitAbstract = true;
+      } else if (/参考文献|GB\/T\s*7714/i.test(title)) {
         mode = "references";
-      } else if (/脚\s*注|注\s*释/.test(title)) {
+      } else if (/脚\s*注|注\s*释|法学引注/.test(title)) {
         mode = "footnotes";
       } else {
         mode = "body";
@@ -161,40 +226,69 @@ function splitSections(lines, allowBareCitations = false) {
       continue;
     }
 
-    if (/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])/.test(s)) {
-      const body = s.replace(/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
-      if (body) sec.abstract.push([lineNo, body]);
-      else mode = "abstract";
+    if (ABSTRACT_LEAD_RE.test(s)) {
+      flushAbsPara();
+      flushBodyPara();
+      sec.hasExplicitAbstract = true;
+      mode = "abstract";
+      const body = s.replace(ABSTRACT_LEAD_RE, "").trim();
+      if (body) pendingAbsPara = { lineNo, lines: [body] };
       continue;
     }
-    if (/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(s)) {
-      const kwBody = s.replace(/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
+
+    if (KEYWORD_LEAD_RE.test(s)) {
+      flushAbsPara();
+      flushBodyPara();
+      const kwBody = s.replace(KEYWORD_LEAD_RE, "").trim();
       sec.keywords.push([lineNo, kwBody]);
       if (mode === "abstract") mode = "body";
       continue;
     }
 
+    // 真实 Markdown 脚注定义优先于章节模式，避免参考文献节后的脚注被误归为书目
+    if (/^\s*\[\^\d+\]:/.test(raw)) {
+      flushAbsPara();
+      flushBodyPara();
+      sec.footnotes.push([lineNo, raw]);
+      continue;
+    }
+
     if (mode === "references" || (allowBareCitations && !seenSectionHeading && GBT_REF_RE.test(raw))) {
-      if (s) sec.references.push([lineNo, raw]);
+      flushAbsPara();
+      flushBodyPara();
+      sec.references.push([lineNo, raw]);
       continue;
     }
     if (
       mode === "footnotes" ||
-      /^\s*\[\^\d+\]:/.test(raw) ||
       (allowBareCitations && !seenSectionHeading && FOOTNOTE_DEF_RE.test(raw))
     ) {
-      if (s) sec.footnotes.push([lineNo, raw]);
+      flushAbsPara();
+      flushBodyPara();
+      sec.footnotes.push([lineNo, raw]);
       continue;
     }
     if (mode === "abstract") {
-      if (s) sec.abstract.push([lineNo, raw]);
+      if (!pendingAbsPara) pendingAbsPara = { lineNo, lines: [s] };
+      else pendingAbsPara.lines.push(s);
       continue;
     }
-    if (s) {
-      const tag = inIntroOutro || !seenSectionHeading ? "IO" : "BODY";
+
+    const tag = inIntroOutro || !seenSectionHeading ? "IO" : "BODY";
+    if (STATUTE_BLOCK_RE.test(raw) || TABLE_LINE_RE.test(raw) || /^\s*(?:[-*+]|\d+[.)])\s+/.test(raw)) {
+      flushBodyPara();
       sec.body.push([lineNo, tag, raw]);
+      continue;
+    }
+    if (!pendingBodyPara || pendingBodyPara.tag !== tag) {
+      flushBodyPara();
+      pendingBodyPara = { lineNo, tag, lines: [s] };
+    } else {
+      pendingBodyPara.lines.push(s);
     }
   }
+  flushAbsPara();
+  flushBodyPara();
   return sec;
 }
 
@@ -226,7 +320,7 @@ function checkBody(items, fails, warns) {
 
     const ordinals = scanText.match(ORDINAL_RE) || [];
     if (ordinals.length >= 3) {
-      fails.push(makeHit(lineNo, "R1.2", "同段密集堆砌模板序数词（首先/其次/再次/最后）", plain));
+      fails.push(makeHit(lineNo, "R1.2", "同段密集堆砌模板序数词：首先、其次、再次、最后", plain));
     }
 
     const parallels = scanText.match(PARALLEL_RE) || [];
@@ -274,7 +368,7 @@ function checkBody(items, fails, warns) {
       warns.push(makeHit(lineNo, "R4.2", "多句段落仅在段尾出现角标，请核查是否将引用内容与作者自述混排", plain));
     }
 
-    const cleanMetric = scanText.replace(PENDING_RE, "").replace(PENDING_PAGE_RE, "").replace(LIST_LABEL_RE, "");
+    const cleanMetric = scanText.replace(PENDING_RE, "").replace(LIST_LABEL_RE, "");
     const zhChars = (cleanMetric.match(/[\u4e00-\u9fff]/g) || []).length;
     charTotal += zhChars;
     const stiffCnt = (cleanMetric.replace(MODERN_WORD_RE, "").match(STIFF_CHAR_RE) || []).length;
@@ -290,11 +384,11 @@ function checkBody(items, fails, warns) {
 
   if (benwenHits.length >= 2) {
     for (const [ln, txt] of benwenHits) {
-      fails.push(makeHit(ln, "R2.5", "正文非导言/结语段反复出现“本文”表态", txt));
+      fails.push(makeHit(ln, "R2.5", "正文非导言或结语段反复出现“本文”表态", txt));
     }
   } else if (benwenHits.length === 1) {
     const [ln, txt] = benwenHits[0];
-    warns.push(makeHit(ln, "R2.5", "正文非导言/结语段出现“本文”，建议直接陈述论断", txt));
+    warns.push(makeHit(ln, "R2.5", "正文非导言或结语段出现“本文”，建议直接陈述论断", txt));
   }
 
   if (
@@ -385,43 +479,81 @@ function checkClic(footnotes, citeStyle, fails, warns) {
   }
 }
 
-function checkFootnoteLinkage(lines, fails) {
-  const refs = new Map();
+function checkFootnoteLinkage(lines, fails, { requireRefs = true } = {}) {
+  const refOrder = [];
+  const refCounts = new Map();
   const defs = new Map();
   let inFence = false;
+  let currentDefId = null;
+
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
     const raw = lines[i];
     if (raw.trim().startsWith("```")) {
       inFence = !inFence;
+      currentDefId = null;
       continue;
     }
     if (inFence) continue;
-    const dm = raw.match(/^\s*\[\^(\d+)\]:/);
+    const dm = raw.match(/^\s*\[\^(\d+)\]:\s*(.*)$/);
     if (dm) {
       const id = dm[1];
+      const text = dm[2].trim();
       if (defs.has(id)) {
         fails.push(makeHit(lineNo, "FN.DUP", `脚注定义 [^${id}] 重复出现`, raw));
       } else {
-        defs.set(id, lineNo);
+        defs.set(id, { lineNo, text });
       }
+      currentDefId = id;
       continue;
     }
+    if (currentDefId && /^\s{2,}\S/.test(raw)) {
+      const entry = defs.get(currentDefId);
+      entry.text = `${entry.text} ${raw.trim()}`.trim();
+      continue;
+    }
+    currentDefId = null;
+
     FOOTNOTE_REF_RE.lastIndex = 0;
     let rm;
     while ((rm = FOOTNOTE_REF_RE.exec(raw)) !== null) {
       const id = rm[1];
-      if (!refs.has(id)) refs.set(id, lineNo);
+      refOrder.push({ id, lineNo });
+      refCounts.set(id, (refCounts.get(id) || 0) + 1);
     }
   }
-  for (const [id, ln] of refs) {
+
+  for (const [id, info] of defs) {
+    if (!info.text) {
+      fails.push(makeHit(info.lineNo, "FN.EMPTY_DEF", `脚注定义 [^${id}] 内容为空`, `[^${id}]:`));
+    }
+  }
+
+  const hasAnyRef = refOrder.length > 0;
+  if (!requireRefs && !hasAnyRef) {
+    return;
+  }
+
+  const seenRefs = new Set();
+  let expectedSeq = 1;
+  for (const { id, lineNo } of refOrder) {
     if (!defs.has(id)) {
-      fails.push(makeHit(ln, "FN.MISSING_DEF", `正文脚注角标 [^${id}] 缺少对应的脚注定义`, `[^${id}]`));
+      fails.push(makeHit(lineNo, "FN.MISSING_DEF", `正文脚注角标 [^${id}] 缺少对应的脚注定义`, `[^${id}]`));
+    }
+    if (seenRefs.has(id)) {
+      fails.push(makeHit(lineNo, "FN.DUP_REF", `正文重复引用了同一脚注角标 [^${id}]，请为每次引用分配独立递增脚注序号`, `[^${id}]`));
+    } else {
+      seenRefs.add(id);
+      if (Number(id) !== expectedSeq) {
+        fails.push(makeHit(lineNo, "FN.ORDER", `正文脚注编号不连续或错序：期望 [^${expectedSeq}]，实际 [^${id}]`, `[^${id}]`));
+      }
+      expectedSeq += 1;
     }
   }
-  for (const [id, ln] of defs) {
-    if (!refs.has(id)) {
-      fails.push(makeHit(ln, "FN.ORPHAN_DEF", `脚注定义 [^${id}] 在正文中未被引用`, `[^${id}]:`));
+
+  for (const [id, info] of defs) {
+    if (!seenRefs.has(id)) {
+      fails.push(makeHit(info.lineNo, "FN.ORPHAN_DEF", `脚注定义 [^${id}] 在正文中未被引用`, `[^${id}]:`));
     }
   }
 }
@@ -483,34 +615,43 @@ export function auditPaperText(
     while ((m = PENDING_RE.exec(line)) !== null) {
       pending.push({ line: lineNo, marker: m[0] });
     }
-    PENDING_PAGE_RE.lastIndex = 0;
-    while ((m = PENDING_PAGE_RE.exec(line)) !== null) {
-      pending.push({ line: lineNo, marker: m[0] });
-    }
   }
 
+  const sec = splitSections(lines, scope === "citations");
+
   if (scope === "abstract") {
-    const nonEmpty = lines.map((l, idx) => [idx + 1, l.trim()]).filter(([, l]) => Boolean(l));
-    const kw = nonEmpty
-      .filter(([, l]) => /^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(l))
-      .map(([i, l]) => [i, l.replace(/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim()]);
-    const absLines = [];
-    for (const [i, l] of nonEmpty) {
-      if (/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(l) || HEADING_RE.test(l)) continue;
-      const cleaned = l.replace(/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
-      if (cleaned) absLines.push([i, cleaned]);
+    if (sec.hasExplicitAbstract) {
+      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns);
+    } else {
+      const paras = [];
+      let cur = null;
+      for (let i = 0; i < lines.length; i++) {
+        const s = lines[i].trim();
+        if (!s || HEADING_RE.test(lines[i]) || KEYWORD_LEAD_RE.test(s)) {
+          if (cur) {
+            paras.push([cur.lineNo, joinSoftLines(cur.lines)]);
+            cur = null;
+          }
+          continue;
+        }
+        if (!cur) cur = { lineNo: i + 1, lines: [s] };
+        else cur.lines.push(s);
+      }
+      if (cur) paras.push([cur.lineNo, joinSoftLines(cur.lines)]);
+      checkAbstract(paras, sec.keywords, paperType, fails, warns);
     }
-    checkAbstract(absLines, kw, paperType, fails, warns);
   } else {
-    const sec = splitSections(lines, scope === "citations");
     if (scope === "body" || scope === "all") {
       checkBody(sec.body, fails, warns);
     }
     if (scope === "all") {
       checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns);
-      checkFootnoteLinkage(lines, fails);
+      checkFootnoteLinkage(lines, fails, { requireRefs: true });
     }
     if (scope === "citations" || scope === "all") {
+      if (scope === "citations") {
+        checkFootnoteLinkage(lines, fails, { requireRefs: false });
+      }
       if (citeMode === "dual" || citeMode === "clic") {
         checkClic(sec.footnotes, citeStyle, fails, warns);
       }
@@ -552,10 +693,11 @@ function main() {
     console.log(USAGE);
     process.exit(opts.help ? 0 : 2);
   }
-  const text =
+  const rawBuf =
     opts.target === "-"
-      ? fs.readFileSync(0, "utf8")
-      : fs.readFileSync(path.resolve(opts.target), "utf8");
+      ? fs.readFileSync(0)
+      : fs.readFileSync(path.resolve(opts.target));
+  const text = decodeBufferSmart(rawBuf);
   const res = auditPaperText(text, opts);
   if (opts.asJson) {
     console.log(JSON.stringify(res, null, 2));
@@ -576,8 +718,14 @@ function main() {
   process.exit(res.status === "PASS" ? 0 : 1);
 }
 
-const isEntry =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
 if (isEntry) {
   main();
 }

@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildLegalRis,
   parseBool,
@@ -364,6 +365,17 @@ export function validateYuandianToolResponse(toolName, payload) {
       return { ok: true, data: payload.data };
     }
     case "yuandian_hall_detect": {
+      if (typeof payload.rawText === "string") {
+        return { ok: false, errorType: "SCHEMA_MISMATCH", error: `核验接口返回不可解析纯文本: ${payload.rawText.slice(0, 120)}` };
+      }
+      const keys = Object.keys(payload);
+      if (keys.length === 0) {
+        return { ok: false, errorType: "SCHEMA_MISMATCH", error: "核验接口返回空对象" };
+      }
+      const hasKnownField = ["data", "results", "result", "items", "citations", "issues", "detections", "hallucinations", "verified", "summary"].some((k) => k in payload);
+      if (!hasKnownField) {
+        return { ok: false, errorType: "SCHEMA_MISMATCH", error: "核验接口响应缺少可识别的结果字段" };
+      }
       return { ok: true, data: payload };
     }
     default:
@@ -424,8 +436,9 @@ export function resolveCaseSearchPlan(opts) {
   if (opts["date-from"] || opts["date-to"]) presentParams.push("date-range");
   if (page !== null) presentParams.push("page");
 
-  if (presentParams.length === 0) {
-    throw new Error("search-case 至少需要传入一个检索条件（如 --q / --title / --reasoning / --case-no / --cause）");
+  const substantiveParams = presentParams.filter((p) => p !== "page" && p !== "search-mode");
+  if (substantiveParams.length === 0) {
+    throw new Error("search-case 至少需要传入一个实质检索条件，禁止仅传 --page 或 --search-mode 发起空检索");
   }
 
   const SUPPORTED = {
@@ -534,13 +547,16 @@ export function resolveLawSearchPlan(opts) {
     throw new Error(`不支持的 search-law --mode: "${mode}"（支持 regulation|article|semantic）`);
   }
   const allValidity = parseBool(opts["all-validity"], false);
+  if (allValidity && opts.validity) {
+    throw new Error("search-law 中 --all-validity 与 --validity 互斥，不能同时传入");
+  }
   const requestedValidity = allValidity ? null : (opts.validity ? String(opts.validity).trim() : "现行有效");
 
   const hasUserCriteria = Boolean(
-    opts.q || opts.name || opts["effect-level"] || opts.region || opts.authority || opts["pub-from"] || opts["pub-to"] || opts["eff-from"] || opts["eff-to"] || opts.validity,
+    opts.q || opts.name || opts["effect-level"] || opts.region || opts.authority || opts["pub-from"] || opts["pub-to"] || opts["eff-from"] || opts["eff-to"],
   );
   if (!hasUserCriteria) {
-    throw new Error("search-law 至少需要提供 --name、--q 或实际筛选条件，禁止仅靠默认时效性发起无条件请求");
+    throw new Error("search-law 至少需要提供 --name、--q 或实际筛选条件，禁止仅靠时效性参数发起无条件请求");
   }
 
   if (mode === "semantic") {
@@ -710,22 +726,32 @@ function scanSensitivePatterns(text) {
   return hits;
 }
 
-function extractStructuredLegalCitations(text) {
+export function extractStructuredLegalCitations(text) {
   const s = String(text || "");
   const found = new Set();
-  const patterns = [
-    /《[^》\n]{2,60}》(?:\s*（[^）\n]{2,30}）)?(?:\s*第[一二三四五六七八九十百千万零〇0-9]+条(?:之[一二三四五六七八九十]+)?(?:第[一二三四五六七八九十0-9]+款)?(?:第[一二三四五六七八九十0-9]+项)?)?/g,
-    /(?:最高人民法院|最高人民检察院)?[^，。；\n]{0,20}[（(](?:19|20)\d{2}[）)][\u4e00-\u9fa5]{1,10}\d+号(?:民事|刑事|行政|执行|赔偿)?(?:判决书|裁定书|调解书|决定书)?/g,
-    /[\u4e00-\u9fa5]{1,8}〔(?:19|20)\d{2}〕\d+号/g,
-    /最高人民法院指导性?案例第?[一二三四五六七八九十百0-9]+号/g,
-  ];
-  for (const re of patterns) {
+  const unrecognizedSuspectedCaseNos = new Set();
+  const statuteRe = /《(?:中华人民共和国)?[^》\n]{1,48}(?:法典|法|条例|规定|办法|解释|决定|规则|意见|通知|批复|通告|细则|准则|纲要|章程|司法解释|修正案)(?:（[^）\n]{1,24}）)?》(?:\s*第[一二三四五六七八九十百千万零〇0-9]+条(?:之[一二三四五六七八九十]+)?(?:第[一二三四五六七八九十0-9]+款)?(?:第[一二三四五六七八九十0-9]+项)?)?/g;
+  const caseNoRe = /[（(](?:19|20)\d{2}[）)][\u4e00-\u9fa5]{1,3}\d{0,4}[\u4e00-\u9fa5]{1,8}\d+号(?:民事|刑事|行政|执行|赔偿)?(?:判决书|裁定书|调解书|决定书)?/g;
+  const docNoRe = /[\u4e00-\u9fa5]{1,8}〔(?:19|20)\d{2}〕\d+号/g;
+  const guidingRe = /最高人民法院指导性?案例第?[一二三四五六七八九十百0-9]+号/g;
+
+  for (const re of [statuteRe, caseNoRe, docNoRe, guidingRe]) {
     for (const m of s.matchAll(re)) {
       const item = m[0].replace(/\s+/g, "").trim();
       if (item.length >= 4) found.add(item);
     }
   }
-  return [...found];
+  const looseCaseRe = /[（(](?:19|20)\d{2}[）)][^\s，。；（）()]{2,24}\d+号/g;
+  for (const m of s.matchAll(looseCaseRe)) {
+    const candidate = m[0].replace(/\s+/g, "").trim();
+    if (![...found].some((f) => f.includes(candidate) || candidate.includes(f))) {
+      unrecognizedSuspectedCaseNos.add(candidate);
+    }
+  }
+  return {
+    citations: [...found],
+    unrecognizedSuspectedCaseNos: [...unrecognizedSuspectedCaseNos],
+  };
 }
 
 export function extractSections(sections = []) {
@@ -1067,12 +1093,17 @@ async function main() {
         result = { ok: false, source: "yuandian", mode, toolName, sentArgs: toolArgs, ...checked };
       } else {
         const recordType = mode === "regulation" ? "law" : "article";
+        let validityMismatchCount = 0;
         const rows = checked.list.slice(0, limit).map((it, idx) => {
           const validityStatus = it.validity_status || null;
-          const validityVerified = Boolean(validityStatus);
+          const validityPresent = Boolean(validityStatus);
           const validityMismatch = Boolean(
-            requestedValidity && validityStatus && !requestedValidity.split(/[\s,，]+/).some((v) => String(validityStatus).includes(v)),
+            requestedValidity &&
+              validityPresent &&
+              !requestedValidity.split(/[\s,，]+/).some((v) => String(validityStatus).includes(v)),
           );
+          if (validityMismatch) validityMismatchCount += 1;
+          const validityMatchesRequest = requestedValidity ? validityPresent && !validityMismatch : validityPresent;
           return {
             index: idx + 1,
             source: "yuandian",
@@ -1087,8 +1118,11 @@ async function main() {
             primaryEffectLevel: it.primary_effect_level || null,
             secondaryEffectLevel: it.secondary_effect_level || null,
             validityStatus,
-            validityVerified,
-            validityWarning: !validityVerified
+            validityPresent,
+            validityMatchesRequest,
+            validityVerified: validityMatchesRequest,
+            validityMismatch,
+            validityWarning: !validityPresent
               ? "结果未返回时效状态，禁止直接认定现行有效，请调用 law-detail 复核"
               : validityMismatch
                 ? `返回时效性（${validityStatus}）与请求条件（${requestedValidity}）不一致`
@@ -1102,7 +1136,9 @@ async function main() {
           };
         });
         result = {
-          ok: true,
+          ok: validityMismatchCount === 0,
+          incomplete: validityMismatchCount > 0 || undefined,
+          validityMismatchCount: validityMismatchCount > 0 ? validityMismatchCount : undefined,
           source: "yuandian",
           endpointHost: resp.endpointHost,
           mode,
@@ -1130,6 +1166,9 @@ async function main() {
     let upstreamStatus = { upstreamIncomplete: false, reasons: [] };
 
     for (const id of opts.id || []) {
+      if (opts.article) {
+        throw new Error("按条号查询必须使用 --name <法规名> --article <条号>，禁止将 --id 与 --article 混用");
+      }
       if (detailType === "auto") {
         throw new Error(`直接传入裸 --id "${id}" 时无法自动判别法规 ID 还是法条 ID，请显式指定 --type law 或 --type article`);
       }
@@ -1237,10 +1276,42 @@ async function main() {
           }
           const pubIso = normalizeDateIso(d.publication_date).iso || d.publication_date || null;
           const effIso = normalizeDateIso(d.effective_date).iso || d.effective_date || null;
+          const expIso = normalizeDateIso(d.expiration_date || d.abolish_date || d.repeal_date || d.invalid_date).iso || null;
           const validityStatus = d.validity_status || null;
+          const normArt = (s) => String(s || "").replace(/\s+/g, "").replace(/^第/, "").replace(/条$/, "");
+          const expectedArt = t.expectedArticleNumber || t.article || null;
+          const actualArt = d.article_number || null;
+          if (expectedArt && actualArt && normArt(expectedArt) !== normArt(actualArt)) {
+            errors.push({
+              query: toolArgs,
+              requestedType: t.type,
+              error: `返回法条号与预期不一致：预期 ${expectedArt}，实际 ${actualArt}`,
+              errorType: "ARTICLE_NUMBER_MISMATCH",
+            });
+            continue;
+          }
           let refDateVerified = undefined;
+          let refDateNote = undefined;
           if (requestedRefDate) {
-            refDateVerified = Boolean(effIso && effIso <= requestedRefDate && validityStatus);
+            const isActiveNow = Boolean(validityStatus && /现行有效/.test(String(validityStatus)));
+            const isRepealed = Boolean(validityStatus && /失效|废止|修改|修订/.test(String(validityStatus)));
+            if (!effIso || effIso > requestedRefDate) {
+              refDateVerified = false;
+              refDateNote = "施行日期缺失或晚于基准日";
+            } else if (isActiveNow) {
+              refDateVerified = true;
+            } else if (isRepealed) {
+              if (expIso) {
+                refDateVerified = requestedRefDate < expIso;
+                if (!refDateVerified) refDateNote = `法规已于 ${expIso} 失效，不适用于基准日 ${requestedRefDate}`;
+              } else {
+                refDateVerified = false;
+                refDateNote = `法规当前状态为“${validityStatus}”且缺少明确失效日期，无法确认基准日 ${requestedRefDate} 是否有效`;
+              }
+            } else {
+              refDateVerified = false;
+              refDateNote = "缺少完整时效区间，需人工复核历史版本";
+            }
           }
           const normalized = {
             source: "yuandian",
@@ -1259,6 +1330,7 @@ async function main() {
             validityVerified: Boolean(validityStatus),
             requestedRefDate: requestedRefDate || undefined,
             refDateVerified,
+            refDateNote,
             publicationDate: pubIso,
             effectiveDate: effIso,
             fullTextLength: fullText.length,
@@ -1328,12 +1400,15 @@ async function main() {
     } else {
       let outboundText;
       let extractedCitations = [];
+      let unrecognizedSuspectedCaseNos = [];
       let sentMode = "structured_citations_only";
       if (allowRawText && confirmExternalSend) {
         outboundText = String(rawText);
         sentMode = "raw_text_confirmed";
       } else {
-        extractedCitations = extractStructuredLegalCitations(rawText);
+        const extracted = extractStructuredLegalCitations(rawText);
+        extractedCitations = extracted.citations;
+        unrecognizedSuspectedCaseNos = extracted.unrecognizedSuspectedCaseNos;
         outboundText = extractedCitations.join("\n");
       }
 
@@ -1372,6 +1447,7 @@ async function main() {
                   endpointHost: resp.endpointHost,
                   sentMode,
                   extractedCount: sentMode === "structured_citations_only" ? extractedCitations.length : undefined,
+                  unrecognizedSuspectedCaseNos: unrecognizedSuspectedCaseNos.length > 0 ? unrecognizedSuspectedCaseNos : undefined,
                   sentCharCount: outboundText.length,
                   result: resp.payload,
                 }
@@ -1393,7 +1469,15 @@ async function main() {
   if (!result?.ok) process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
+if (isEntry) {
   main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
     process.exit(1);
