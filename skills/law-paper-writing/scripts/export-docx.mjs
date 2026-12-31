@@ -1204,10 +1204,35 @@ function buildFooterXml(showPageNum, cfg) {
 </w:ftr>`;
 }
 
-function replaceParagraphTextPreservingStyle(pXml, newText) {
+function replaceParagraphTextPreservingStyle(pXml, newText, { runs = null, clearHintColor = true } = {}) {
   const openTag = pXml.match(/^<w:p\b[^>]*>/)?.[0] || "<w:p>";
-  const pPr = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
-  const firstRPr = pXml.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
+  let pPr = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+  if (clearHintColor) {
+    pPr = pPr.replace(/<w:color\b[^>]*w:val="0000FF"[^>]*\/>/gi, `<w:color w:val="000000"/>`);
+  }
+  if (Array.isArray(runs) && runs.length > 0) {
+    const rendered = runs
+      .map((r) => {
+        const items = [];
+        if (r.asciiFont || r.eastAsiaFont) {
+          const asc = r.asciiFont || "Times New Roman";
+          const ea = r.eastAsiaFont || "宋体";
+          items.push(`<w:rFonts w:ascii="${xmlEscape(asc)}" w:hAnsi="${xmlEscape(asc)}" w:eastAsia="${xmlEscape(ea)}" w:cs="${xmlEscape(asc)}"/>`);
+        }
+        if (r.bold) items.push("<w:b/><w:bCs/>");
+        if (r.italic) items.push("<w:i/><w:iCs/>");
+        if (r.underline) items.push(`<w:u w:val="single"/>`);
+        if (r.sizeHalfPt) items.push(`<w:sz w:val="${r.sizeHalfPt}"/><w:szCs w:val="${r.sizeHalfPt}"/>`);
+        items.push(`<w:color w:val="${xmlEscape(r.color || "000000")}"/>`);
+        return `<w:r><w:rPr>${items.join("")}</w:rPr><w:t xml:space="preserve">${xmlEscape(r.text ?? "")}</w:t></w:r>`;
+      })
+      .join("");
+    return `${openTag}${pPr}${rendered}</w:p>`;
+  }
+  let firstRPr = pXml.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
+  if (clearHintColor && firstRPr) {
+    firstRPr = firstRPr.replace(/<w:color\b[^>]*w:val="0000FF"[^>]*\/>/gi, `<w:color w:val="000000"/>`);
+  }
   return `${openTag}${pPr}<w:r>${firstRPr}<w:t xml:space="preserve">${xmlEscape(newText)}</w:t></w:r></w:p>`;
 }
 
@@ -1360,8 +1385,13 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
       if (working[idx].tag !== "w:p") {
         throw new Error(`template-map 中索引 ${idx} 不是段落节点，实际为 ${working[idx].tag}`);
       }
-      working[idx].xml = replaceParagraphTextPreservingStyle(working[idx].xml, upd.text);
-      working[idx].text = String(upd.text || "");
+      working[idx].xml = replaceParagraphTextPreservingStyle(working[idx].xml, upd.text, {
+        runs: upd.runs || null,
+        clearHintColor: upd.clearHintColor !== false,
+      });
+      working[idx].text = Array.isArray(upd.runs)
+        ? upd.runs.map((r) => String(r.text || "")).join("")
+        : String(upd.text || "");
     }
   }
 
