@@ -65,7 +65,7 @@ uv tool install zotero-mcp-server
 
 ---
 
-## 四、三态前置门控与实测入库流程
+## 四、本地读写前置校验与入库流程
 
 ### 0. 按操作类型分级核验
 - **本地只读操作**：执行 `zotero_search_items`、`zotero_get_item_metadata`、`zotero_get_annotations` 前，仅需运行 `ensure-zotero` 确认 `readReady: true`，不要求写入授权。

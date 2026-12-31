@@ -12,7 +12,7 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 启动涉及外部取证、入库或全文交付的任务前，先确认目标合规要求与工具可用态，禁止跳过检查盲目降级或强行写入：
 
 1. 合规前置确认：针对学位论文或期刊投稿任务，在动笔前先向用户确认适用校规或刊规对 AI 辅助范围、使用披露声明、独立完成要求以及查重与 AIGC 检测的边界；超出允许范围的生成请求须提示风险并缩减为资料整理、框架诊断或规范核验。
-2. Zotero 三态门禁：拟执行本地文献归档时，优先调用 `node skills/cnki-search/scripts/cnki.mjs ensure-zotero` 或 `node skills/pkulaw-search/scripts/pkulaw.mjs ensure-zotero` 启动桌面端并确认本地读取就绪；写入前再经 MCP 调用 `zotero_write_capabilities` 检查本地写入授权，仅在本地写入明确就绪时入库，缺失授权时提示用户执行 `zotero_authorize_local_writes` 或升级至 Zotero 10+，不得未经授权切换至云端 `hybrid` 写入；未安装或不可写时自动导出无 DOI 的 `.ris`、`.bib` 与 Markdown 清单。若此前在桌面端关闭期间触发过 60 秒失败缓存，待缓存过期后再复核或重连 MCP。
+2. Zotero 本地读写门禁：拟执行本地文献归档时，优先调用 `node skills/cnki-search/scripts/cnki.mjs ensure-zotero` 或 `node skills/pkulaw-search/scripts/pkulaw.mjs ensure-zotero` 启动桌面端并确认本地读取就绪；写入前再经 MCP 调用 `zotero_write_capabilities` 检查本地写入授权，仅在本地写入明确就绪时入库，缺失授权时提示用户执行 `zotero_authorize_local_writes` 或升级至 Zotero 10+，不得未经授权切换至云端 `hybrid` 写入；未安装或不可写时自动导出无 DOI 的 `.ris`、`.bib` 与 Markdown 清单。若此前在桌面端关闭期间触发过 60 秒失败缓存，待缓存过期后再复核或重连 MCP。
 3. 知网检索门禁：调用 `cnki.mjs` 执行期刊/硕博检索、CLSCI 2024–2026 名录过滤、详情抽取与 PDF/CAJ 验真下载；同一知网站点任务必须串行执行，严禁多子任务并发共用同一浏览器空间。
 4. 北大法宝与元典回退门禁：优先调用 `pkulaw.mjs` 采集现行或基准日法条、司法解释与裁判文书全文；遇限流、登录受阻或无浏览器环境时切换至 `yuandian.mjs` 执行检索与详情补采，逐案记录实际来源库、文书标识与核验方式，并遵守跨库去重和外发脱敏红线。
 5. 去 AI 与成稿交付门禁：正文、摘要、引注或全文初稿交付前，必须运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md>`，如用户提供了学校或期刊细则则附带 `--rules-config <rules.json>`，自动返工最多两轮；硬失败项归零且证据台账无越级引用后，调用 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --out <paper.docx> --preset journal|thesis` 独立导出，或通过 `--template <school.docx> --template-map <map.json> --style-config <style.json>` 直接注入学校 Word 模板并生成真实页下注、三线表与法学排版成稿。
@@ -34,14 +34,14 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 | 2 | 选题诊断 | 评估真问题、学术与实践意义、可驾驭性与文献饱和度 | `core_principles.md` | 诊断结论、核心研究问题与备选题目 |
 | 3 | CNKI 检索 | 调用 `cnki-search` 检出核心文献、导出无 DOI 书目与目标期刊实测数据 | `cnki_integration.md` | 检索条件记录、完整性字段齐全的 JSON/引文清单 |
 | 4 | 北大法宝与元典检索 | 调用 `pkulaw-search` 与 `yuandian.mjs` 核验法条版本并采集判例原文 | `pkulaw_integration.md` | 法条版本与基准日台账、全文核验后的判例 JSON |
-| 5 | 文献综述 | 按学术谱系、争论点、争议边界、研究断裂点四层组织综述 | `core_principles.md`、`de_ai_law_style.md` | 聚类综述正文、实际检索库声明、无二手张冠李戴 |
+| 5 | 文献综述 | 按学术谱系、争论点、争议边界与研究断裂点组织综述 | `core_principles.md`、`de_ai_law_style.md` | 聚类综述正文、实际检索库声明、无二手张冠李戴 |
 | 6 | 理论框架 | 界定核心概念、分析规范构成要件、构建法教义学体系 | `doctrinal_research.md` | 概念边界、规范解释链条与体系定位 |
-| 7 | 论证设计 | 搭建论题、论据、推理、反驳与结论五要素及归一化篇幅大纲 | `argument_structure.md` | 四要素小节提纲、100% 闭合篇幅预算与反驳设计 |
-| 8 | 案例分析 | 开展个案三维度剖析或规范化的类案抽样编码统计 | `case_study_method.md` | 逐案来源与去重表、样本流失漏斗与可复现统计口径 |
+| 7 | 论证设计 | 搭建论题、论据、推理、反驳与结论及归一化篇幅大纲 | `argument_structure.md` | 小节论证提纲、100% 闭合篇幅预算与反驳设计 |
+| 8 | 案例分析 | 开展个案深度剖析或规范化的类案抽样编码统计 | `case_study_method.md` | 逐案来源与去重表、样本流失漏斗与可复现统计口径 |
 | 9 | 规范审查与去 AI | 执行双轨引注核验、正文脚注对齐、去 AI 润色与门禁复查 | `citation_rules.md`、`de_ai_law_style.md`、`source-verbatim.md` | `check-paper.mjs` 通过报告、无残留 DOI 与未核占位 |
 | 10 | 发表策略 | 基于实测期刊影响因子、收录名录与当期栏目匹配投稿方案 | `publication_strategy.md`、`journals_cssci_law.md` | 分层投稿清单、官方投稿核验提示与审稿预判 |
 
-## 十大工作模式与必读依赖
+## 工作模式与必读依赖
 
 | 模式 | 典型触发词 | 执行主链 | 必读参考与模板 |
 | :--- | :--- | :--- | :--- |
@@ -58,7 +58,7 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 
 ## 证据台账与严谨写作铁律
 
-1. 四不编造：严禁编造论文文献、法律条文与司法解释、司法判例案号与裁判理由、实证统计数据或域外法条译文。
+1. 严禁编造素材：严禁编造论文文献、法律条文与司法解释、司法判例案号与裁判理由、实证统计数据或域外法条译文。
 2. 贯穿全流程的证据台账：每条进入正文的外部依据都须登记主张摘要、来源数据库、稳定标识或案号、原文具体页码或条文序号以及当前核验状态。默认状态为 `[待核验]`，只有在亲自读取原文全文或验证过权威下载件后，才允许升级为 `[原文核实]`；仅看过题录摘要的记为 `[摘要参考]`，来自他人转引的记为 `[二手引用]`。禁止将摘要参考或检索失败记录升格为原文依据。
 3. 法律规范时间效力核对：按研究基准日、法律事实发生日与条文施行日期分别核对规范版本与过渡衔接规则；历史案件研究须检索事实发生时适用版本并说明新旧法衔接，不能一律套用检索当日的现行文本。
 4. 实证与比较法边界：类案实证须如实披露实际检索数据库、检索式、时间与地域范围、跨审级去重规则、样本流失漏斗与统计分母；比较法引用须写明法域、原文名称、版本日期及译文出处，未查核域外原始法源时保持 `[二手引用]` 标注。

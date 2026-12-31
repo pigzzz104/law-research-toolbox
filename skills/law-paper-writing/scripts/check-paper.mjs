@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 法学论文写作质量与去 AI 门禁检查脚本
- * 零外部依赖，Node.js >= 18，覆盖上财法学四维十四项、深层结构污染、摘要规则与双轨引注核验。
+ * 零外部依赖，Node.js >= 18，辅助核验法学学术底线、常见 AI 表达与结构信号、摘要规范及双轨引注，不替代人工语义终审。
  */
 
 import fs from "node:fs";
@@ -32,7 +32,7 @@ const BANNED_PHRASES = [
   {
     rule: "R3.2",
     label: "空泛修饰或无依据拔高",
-    re: /填补了?[^，。；]{0,8}空白|首次系统考察|具有重要意义|日益凸显|广泛关注|全面发展|深刻影响|(?:进行了|作了|开展)深入研究|赋能|抓手|护城河|底层逻辑|压舱石|数字浪潮/g,
+    re: /填补了?[^，。；]{0,8}空白|首次系统考察|具有重要意义|日益凸显|广泛关注|全面发展|深刻影响|(?:进行了|作了|开展)深入研究|赋能|抓手|护城河|底层逻辑|压舱石|数字浪潮|症结在于|补齐[^，。；]{0,10}短板|依托[^，。；]{0,12}契机|结合我国实际/g,
   },
   {
     rule: "R5.4",
@@ -42,9 +42,12 @@ const BANNED_PHRASES = [
 ];
 
 const ORDINAL_RE = /首先|其次|再次|最后/g;
-const PARALLEL_RE = /既[^。！？\n]{1,25}也[^。！？\n]{1,25}更|不是[^。！？\n]{1,25}而是/g;
+const PARALLEL_RE = /既[^。！？\n]{1,25}也[^。！？\n]{1,25}更|不是[^。！？\n]{1,25}而是|只有[^。！？\n]{1,28}才能/g;
 const FAKE_RANK_LEAD_RE = /^(?:最典型的是|最典型|最容易|也容易|类似的还有|同样容易|更麻烦的是|更重要的是)/;
 const SLOGAN_SHORT_RE = /^(?:答案很清楚|问题也出在这里|这才是关键|值得停下来想想|这恰恰说明问题所在)[。！]?$/;
+const LECTURE_TONE_RE = /结果便是|更棘手的是|两相叠加|顺着这一|反观|完全可以|恰恰|终究|毫无动静|站住脚|放到具体案件里看/g;
+const BOOK_TITLE_RE = /《[^》]{1,48}》/g;
+const STATUTE_ART_RE = /第\s*(?:\d+|[一二三四五六七八九十百千]+)\s*条/g;
 
 const MODERN_WORD_RE = /若干|必须|无须|须知|即使|即便|立即|即时|即将|当即|随即|即刻|即期|仍然|仍旧|若无|倘若|如若|即便如此/g;
 const STIFF_CHAR_RE = /[仍须若即]/g;
@@ -185,10 +188,12 @@ function splitSections(lines, allowBareCitations = false) {
 
   const flushBodyPara = () => {
     if (pendingBodyPara && pendingBodyPara.lines.length > 0) {
-      sec.body.push([pendingBodyPara.lineNo, pendingBodyPara.tag, joinSoftLines(pendingBodyPara.lines)]);
+      sec.body.push([pendingBodyPara.lineNo, pendingBodyPara.tag, joinSoftLines(pendingBodyPara.lines), pendingBodyPara.subId]);
     }
     pendingBodyPara = null;
   };
+  let curSubId = null;
+  let subSeq = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
@@ -225,6 +230,12 @@ function splitSections(lines, allowBareCitations = false) {
       } else {
         mode = "body";
         inIntroOutro = INTRO_OUTRO_RE.test(title);
+        if (level === 3) {
+          subSeq += 1;
+          curSubId = `H3#${subSeq}:${title}`;
+        } else if (level <= 2) {
+          curSubId = null;
+        }
       }
       continue;
     }
@@ -280,12 +291,12 @@ function splitSections(lines, allowBareCitations = false) {
     const tag = inIntroOutro || !seenSectionHeading ? "IO" : "BODY";
     if (STATUTE_BLOCK_RE.test(raw) || TABLE_LINE_RE.test(raw) || /^\s*(?:[-*+]|\d+[.)])\s+/.test(raw)) {
       flushBodyPara();
-      sec.body.push([lineNo, tag, raw]);
+      sec.body.push([lineNo, tag, raw, curSubId]);
       continue;
     }
-    if (!pendingBodyPara || pendingBodyPara.tag !== tag) {
+    if (!pendingBodyPara || pendingBodyPara.tag !== tag || pendingBodyPara.subId !== curSubId) {
       flushBodyPara();
-      pendingBodyPara = { lineNo, tag, lines: [s] };
+      pendingBodyPara = { lineNo, tag, lines: [s], subId: curSubId };
     } else {
       pendingBodyPara.lines.push(s);
     }
@@ -304,12 +315,16 @@ function checkBody(items, fails, warns, rulesCfg = {}) {
   const benwenHits = [];
   const countryTerms = new Set();
   let consecutiveFakeRanks = 0;
+  let consecutiveShortCaps = 0;
+  let lectureHits = [];
+  const subStats = new Map();
   const exemptSet = new Set(Array.isArray(rulesCfg.exemptPhrases) ? rulesCfg.exemptPhrases : []);
   const extraBanned = Array.isArray(rulesCfg.extraBannedPhrases) ? rulesCfg.extraBannedPhrases : [];
 
-  for (const [lineNo, tag, raw] of items) {
+  for (const [lineNo, tag, raw, subId = null] of items) {
     if (STATUTE_BLOCK_RE.test(raw) || TABLE_LINE_RE.test(raw)) {
       consecutiveFakeRanks = 0;
+      consecutiveShortCaps = 0;
       continue;
     }
     const plain = raw.replace(/[*_`]/g, "");
@@ -380,7 +395,45 @@ function checkBody(items, fails, warns, rulesCfg = {}) {
     const marks = [...plain.matchAll(FOOTNOTE_MARK_RE)];
     const sentCnt = (plain.match(/[。！？]/g) || []).length;
     if (sentCnt >= 2 && marks.length === 1 && marks[0].index + marks[0][0].length >= plain.trim().length - 2) {
-      warns.push(makeHit(lineNo, "R4.2", "多句段落仅在段尾出现角标，请核查是否将引用内容与作者自述混排", plain));
+      warns.push(makeHit(lineNo, "R4.2", "多句段落仅在段尾出现角标，请核查是否将引用内容与作者自述混排；若确属全段同源请保持自然断句，切勿合并为超长分号句以消除提示", plain));
+    }
+
+    const noFoot = plain.replace(FOOTNOTE_MARK_RE, "").trim();
+    const sentences = noFoot.split(/[。！？]/).map((s) => s.trim()).filter(Boolean);
+    for (const s of sentences) {
+      const stripped = s.replace(BOOK_TITLE_RE, "").replace(DOC_NO_PAREN_RE, "").replace(/（[^）]{1,36}）/g, "").replace(/\s+/g, "");
+      const semiCnt = (s.match(/；/g) || []).length;
+      if (stripped.length > 90 || semiCnt >= 3) {
+        warns.push(makeHit(lineNo, "R5.5", `单句过长或分号过多（剔除书名号与括号后 ${stripped.length} 字，含 ${semiCnt} 个分号），可能存在信息过载，建议按判断边界拆句`, s));
+      }
+      const bookCnt = (s.match(BOOK_TITLE_RE) || []).length;
+      const artCnt = (s.match(STATUTE_ART_RE) || []).length;
+      if (bookCnt >= 4 || (bookCnt >= 3 && artCnt >= 4)) {
+        warns.push(makeHit(lineNo, "R5.6", `单句密集罗列多部法规或条款（${bookCnt} 处书名号、${artCnt} 处条文号），建议拆句或将次要出处移入脚注`, s));
+      }
+    }
+
+    if (sentences.length >= 2 && sentences[0].length <= 22 && !/^[《“]/.test(sentences[0])) {
+      consecutiveShortCaps += 1;
+      if (consecutiveShortCaps >= 3) {
+        warns.push(makeHit(lineNo, "R5.7", "连续多段以短句起笔，请核查是否存在“段首总括帽 + 分述”的结构同质化", sentences[0]));
+      }
+    } else {
+      consecutiveShortCaps = 0;
+    }
+
+    LECTURE_TONE_RE.lastIndex = 0;
+    const paraLectures = scanText.match(LECTURE_TONE_RE) || [];
+    if (paraLectures.length >= 2) {
+      warns.push(makeHit(lineNo, "R5.8", `单段多次出现讲解腔或冗余强调副词（${paraLectures.join("、")}），建议回调克制书面语`, plain));
+    }
+    for (const hit of paraLectures) lectureHits.push([lineNo, hit, plain]);
+
+    if (subId && !/^\s*(?:[-*+]|\d+[.)])\s+/.test(raw)) {
+      const st = subStats.get(subId) || { paras: 0, chars: 0, firstLine: lineNo };
+      st.paras += 1;
+      st.chars += noFoot.replace(/\s+/g, "").length;
+      subStats.set(subId, st);
     }
 
     const cleanMetric = scanText.replace(PENDING_RE, "").replace(LIST_LABEL_RE, "");
@@ -427,6 +480,21 @@ function checkBody(items, fails, warns, rulesCfg = {}) {
 
   if (countryTerms.has("我国") && countryTerms.has("中华人民共和国")) {
     warns.push(makeHit(0, "R2.3", "正文非法律全称处同时混用“我国”与“中华人民共和国”，建议统一", ""));
+  }
+
+  if (lectureHits.length >= 4) {
+    const terms = [...new Set(lectureHits.map((x) => x[1]))].slice(0, 6).join("、");
+    warns.push(makeHit(0, "R5.8", `全篇高频出现学术讲解腔或冗余强调副词共 ${lectureHits.length} 次（含 ${terms}），建议整体回调克制书面语`, ""));
+  }
+
+  const subs = [...subStats.values()].filter((st) => st.paras >= 2 && st.chars >= 150);
+  if (subs.length >= 3) {
+    const sameParaCnt = subs.every((st) => st.paras === subs[0].paras);
+    const avgChars = subs.reduce((acc, st) => acc + st.chars, 0) / subs.length;
+    const spread = (Math.max(...subs.map((st) => st.chars)) - Math.min(...subs.map((st) => st.chars))) / avgChars;
+    if (sameParaCnt && spread < 0.15) {
+      warns.push(makeHit(0, "R5.9", `多个同级小节段落数相同（各 ${subs[0].paras} 段）且篇幅高度接近，请核查是否存在跨节结构同质化`, ""));
+    }
   }
 }
 
