@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 法学论文零依赖原生 OOXML Word 文档导出器
- * Node.js >= 18，直接将 Markdown 论文转为带真实页下注、三线表与法学排版的 .docx 文件。
+ * Node.js >= 18，支持独立生成与基于任意高校 .docx 模板的探测、样式映射与正文/真实页下注注入。
  */
 
 import fs from "node:fs";
@@ -12,18 +12,26 @@ import zlib from "node:zlib";
 const USAGE = `法学论文 Word 文档导出器 (export-docx.mjs)
 
 用法:
-  node export-docx.mjs <input.md> --out <output.docx> [选项]
+  1. 独立导出:
+     node export-docx.mjs <input.md> --out <output.docx> [选项]
+  2. 探测高校模板结构:
+     node export-docx.mjs --inspect-template <school.docx> [--json]
+  3. 套用高校 Word 模板注入导出:
+     node export-docx.mjs <input.md> --template <school.docx> --out <output.docx> [--template-map <map.json>] [选项]
 
 选项:
-  --out <path.docx>            输出 Word 文件路径，必填
+  --out <path.docx>            输出 Word 文件路径
+  --inspect-template <docx>    只读解析模板的样式映射、页边距与段落索引结构
+  --template <school.docx>     基于已有 Word 模板保留封面、校徽、分节页码与目录并注入正文与真实页下注
+  --template-map <map.json>    模板注入映射配置，支持段落更新、正文起止区间与说明段清理
   --preset <journal|thesis>    排版预设: journal 默认为中文法学期刊，thesis 为学位论文
   --footnote-restart <mode>    页下注编号方式: page 每页重编或 continuous 全文连续
   --footnote-fmt <fmt>         脚注编号样式: circle 带圈数字或 decimal 阿拉伯数字
-  --style-config <file.json>   自定义字号、字体、行距与页边距的 JSON 配置文件
-  --header-text <text>         可选页眉文字，journal 默认空，thesis 默认论文主标题
+  --style-config <file.json>   自定义字号、字体、标题对齐、行距与页边距的 JSON 配置文件
+  --header-text <text>         独立导出时的可选页眉文字
   --allow-draft                允许导出含待核验或待核引文页标记的草稿版本
   --overwrite                  目标 .docx 已存在时显式允许覆盖
-  --json                       以 JSON 格式输出导出摘要
+  --json                       以 JSON 格式输出结构化结果
   --help                       显示帮助信息
 `;
 
@@ -44,6 +52,9 @@ const PRESETS = {
     h1SizeHalfPt: 28,
     h2SizeHalfPt: 24,
     h3SizeHalfPt: 21,
+    h1Align: "left",
+    h2Align: "left",
+    h3Align: "left",
     footnoteSizeHalfPt: 18,
     quoteSizeHalfPt: 20,
     lineTwips: 360,
@@ -70,6 +81,9 @@ const PRESETS = {
     h1SizeHalfPt: 30,
     h2SizeHalfPt: 28,
     h3SizeHalfPt: 24,
+    h1Align: "center",
+    h2Align: "left",
+    h3Align: "left",
     footnoteSizeHalfPt: 18,
     quoteSizeHalfPt: 22,
     lineTwips: 400,
@@ -113,6 +127,25 @@ function xmlEscape(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+function xmlUnescape(str) {
+  return String(str ?? "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function extractPlainTextFromXml(xml) {
+  const parts = [];
+  const re = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g;
+  let m;
+  while ((m = re.exec(xml)) !== null) {
+    parts.push(xmlUnescape(m[1]));
+  }
+  return parts.join("");
 }
 
 function joinSoftLines(lines) {
@@ -214,6 +247,270 @@ function buildZipBuffer(entries) {
   eocd.writeUInt16LE(0, 20);
 
   return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+export function readZipEntries(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) {
+    throw new Error("无效的 .docx 文件：文件过小或非 ZIP 容器");
+  }
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocdPos = -1;
+  for (let p = buf.length - 22; p >= minEocd; p--) {
+    if (buf.readUInt32LE(p) === 0x06054b50) {
+      eocdPos = p;
+      break;
+    }
+  }
+  if (eocdPos < 0) {
+    throw new Error("无效的 .docx 文件：未找到 ZIP 目录尾记录");
+  }
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+
+  const map = new Map();
+  let cursor = cdOffset;
+  for (let i = 0; i < totalEntries; i++) {
+    if (buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error("损坏的 .docx 文件：中央目录头签名错误");
+    }
+    const method = buf.readUInt16LE(cursor + 10);
+    const compSize = buf.readUInt32LE(cursor + 20);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const localOffset = buf.readUInt32LE(cursor + 42);
+    const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith("/")) continue;
+
+    if (buf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`损坏的 .docx 条目：${name}`);
+    }
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const compSlice = buf.subarray(dataStart, dataStart + compSize);
+    let rawData;
+    if (method === 0) {
+      rawData = Buffer.from(compSlice);
+    } else if (method === 8) {
+      rawData = zlib.inflateRawSync(compSlice);
+    } else {
+      throw new Error(`不支持的 ZIP 压缩方式 ${method}：${name}`);
+    }
+    map.set(name, rawData);
+  }
+  return map;
+}
+
+function splitBodyChildren(documentXml) {
+  const bodyOpenMatch = documentXml.match(/<w:body\b[^>]*>/);
+  const bodyCloseIdx = documentXml.lastIndexOf("</w:body>");
+  if (!bodyOpenMatch || bodyCloseIdx < 0) {
+    throw new Error("模板 word/document.xml 缺少 <w:body> 节点");
+  }
+  const bodyContentStart = bodyOpenMatch.index + bodyOpenMatch[0].length;
+  const prefix = documentXml.slice(0, bodyContentStart);
+  const inner = documentXml.slice(bodyContentStart, bodyCloseIdx);
+  const suffix = documentXml.slice(bodyCloseIdx);
+
+  const elements = [];
+  let i = 0;
+  const n = inner.length;
+
+  const skipWhitespace = () => {
+    while (i < n && /\s/.test(inner[i])) i += 1;
+  };
+
+  while (i < n) {
+    skipWhitespace();
+    if (i >= n) break;
+    if (inner.startsWith("<!--", i)) {
+      const end = inner.indexOf("-->", i + 4);
+      i = end >= 0 ? end + 3 : n;
+      continue;
+    }
+    if (inner[i] !== "<") {
+      const nextLt = inner.indexOf("<", i);
+      i = nextLt >= 0 ? nextLt : n;
+      continue;
+    }
+    const start = i;
+    let depth = 0;
+    let rootTag = "";
+
+    while (i < n) {
+      if (inner.startsWith("<!--", i)) {
+        const end = inner.indexOf("-->", i + 4);
+        i = end >= 0 ? end + 3 : n;
+        continue;
+      }
+      if (inner.startsWith("<![CDATA[", i)) {
+        const end = inner.indexOf("]]>", i + 9);
+        i = end >= 0 ? end + 3 : n;
+        continue;
+      }
+      const lt = inner.indexOf("<", i);
+      if (lt < 0) {
+        i = n;
+        break;
+      }
+      let gt = lt + 1;
+      let quote = null;
+      while (gt < n) {
+        const ch = inner[gt];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ">") {
+          break;
+        }
+        gt += 1;
+      }
+      if (gt >= n) {
+        i = n;
+        break;
+      }
+      const token = inner.slice(lt, gt + 1);
+      i = gt + 1;
+
+      if (token.startsWith("<?") || token.startsWith("<!")) {
+        continue;
+      }
+      if (token.startsWith("</")) {
+        depth -= 1;
+        if (depth <= 0) break;
+      } else if (token.endsWith("/>")) {
+        if (depth === 0) {
+          const tm = token.match(/^<([^\s/>]+)/);
+          rootTag = tm ? tm[1] : "";
+          break;
+        }
+      } else {
+        if (depth === 0) {
+          const tm = token.match(/^<([^\s/>]+)/);
+          rootTag = tm ? tm[1] : "";
+        }
+        depth += 1;
+      }
+    }
+
+    const xml = inner.slice(start, i);
+    const styleMatch = xml.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/);
+    const hasSectPr = rootTag === "w:sectPr" || /<w:sectPr\b/.test(xml);
+    const text = extractPlainTextFromXml(xml).replace(/\s+/g, " ").trim();
+    elements.push({
+      index: elements.length,
+      tag: rootTag,
+      styleId: styleMatch ? styleMatch[1] : "",
+      hasSectPr,
+      text,
+      xml,
+    });
+  }
+
+  return { prefix, elements, suffix };
+}
+
+function parseTemplateStyles(stylesXml) {
+  const byName = new Map();
+  const all = [];
+  const styleRe = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g;
+  let m;
+  while ((m = styleRe.exec(stylesXml || "")) !== null) {
+    const attrs = m[1];
+    const body = m[2];
+    const type = attrs.match(/w:type="([^"]+)"/)?.[1] || "";
+    const styleId = attrs.match(/w:styleId="([^"]+)"/)?.[1] || "";
+    const name = body.match(/<w:name\b[^>]*w:val="([^"]+)"/)?.[1] || "";
+    if (!styleId) continue;
+    all.push({ type, styleId, name });
+    if (name) byName.set(name.toLowerCase(), styleId);
+  }
+  const pick = (...names) => {
+    for (const nm of names) {
+      const id = byName.get(nm.toLowerCase());
+      if (id) return id;
+    }
+    return null;
+  };
+  return {
+    all,
+    mapped: {
+      normal: pick("Normal", "正文") || "Normal",
+      heading1: pick("heading 1", "标题 1") || "Heading1",
+      heading2: pick("heading 2", "标题 2") || "Heading2",
+      heading3: pick("heading 3", "标题 3") || "Heading3",
+      heading4: pick("heading 4", "标题 4") || "Heading4",
+      footnoteText: pick("footnote text", "脚注文本"),
+      footnoteReference: pick("footnote reference", "脚注引用"),
+    },
+  };
+}
+
+function parsePageSetupFromDocument(documentXml) {
+  const sectMatches = [...documentXml.matchAll(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g)];
+  if (sectMatches.length === 0) return null;
+  const lastSect = sectMatches[sectMatches.length - 1][0];
+  const pgSz = lastSect.match(/<w:pgSz\b([^>]*)\/>/)?.[1] || "";
+  const pgMar = lastSect.match(/<w:pgMar\b([^>]*)\/>/)?.[1] || "";
+  const numAttr = (src, key) => {
+    const v = src.match(new RegExp(`w:${key}="(\\d+)"`))?.[1];
+    return v ? Number(v) : null;
+  };
+  const toCm = (twips) => (twips ? Number(((twips / 1440) * 2.54).toFixed(2)) : null);
+  const w = numAttr(pgSz, "w");
+  const h = numAttr(pgSz, "h");
+  const top = numAttr(pgMar, "top");
+  const bottom = numAttr(pgMar, "bottom");
+  const left = numAttr(pgMar, "left");
+  const right = numAttr(pgMar, "right");
+  return {
+    sectionCount: sectMatches.length,
+    pageWidthTwips: w,
+    pageHeightTwips: h,
+    marginsTwips: { top, bottom, left, right },
+    marginsCm: { top: toCm(top), bottom: toCm(bottom), left: toCm(left), right: toCm(right) },
+  };
+}
+
+export function inspectDocxTemplate(templatePath) {
+  const absPath = path.resolve(templatePath);
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`模板文件不存在: ${absPath}`);
+  }
+  const entries = readZipEntries(fs.readFileSync(absPath));
+  const docBuf = entries.get("word/document.xml");
+  if (!docBuf) throw new Error("模板缺少 word/document.xml");
+  const docXml = docBuf.toString("utf8");
+  const stylesXml = entries.get("word/styles.xml")?.toString("utf8") || "";
+  const styleInfo = parseTemplateStyles(stylesXml);
+  const pageSetup = parsePageSetupFromDocument(docXml);
+  const { elements } = splitBodyChildren(docXml);
+
+  const visibleAnchors = elements
+    .filter((el) => el.text || el.hasSectPr || el.tag !== "w:p")
+    .map((el) => ({
+      index: el.index,
+      tag: el.tag,
+      styleId: el.styleId || undefined,
+      hasSectPr: el.hasSectPr || undefined,
+      preview: el.text.slice(0, 90),
+    }));
+
+  return {
+    ok: true,
+    templatePath: absPath,
+    fileCount: entries.size,
+    hasFootnotesPart: entries.has("word/footnotes.xml"),
+    hasMediaFiles: [...entries.keys()].filter((k) => k.startsWith("word/media/")),
+    styleMap: styleInfo.mapped,
+    pageSetup,
+    totalBodyElements: elements.length,
+    anchors: visibleAnchors,
+  };
 }
 
 function isTableSeparatorLine(line) {
@@ -523,7 +820,15 @@ export function parseMarkdownPaper(markdown, { allowDraft = false } = {}) {
 function renderInlineRuns(
   text,
   keyToWordId,
-  { boldDefault = false, italicDefault = false, sizeHalfPt = null, eastAsiaFont = null, renderedFnIds = null } = {},
+  {
+    boldDefault = false,
+    italicDefault = false,
+    sizeHalfPt = null,
+    eastAsiaFont = null,
+    asciiFont = "Times New Roman",
+    footnoteRefStyleId = "FootnoteReference",
+    renderedFnIds = null,
+  } = {},
 ) {
   const s = String(text || "");
   const runs = [];
@@ -534,7 +839,9 @@ function renderInlineRuns(
     if (!buf) return;
     const rPrItems = [];
     if (eastAsiaFont) {
-      rPrItems.push(`<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="${xmlEscape(eastAsiaFont)}"/>`);
+      rPrItems.push(
+        `<w:rFonts w:ascii="${xmlEscape(asciiFont)}" w:hAnsi="${xmlEscape(asciiFont)}" w:eastAsia="${xmlEscape(eastAsiaFont)}"/>`,
+      );
     }
     if (boldDefault) rPrItems.push("<w:b/><w:bCs/>");
     if (italicDefault) rPrItems.push("<w:i/><w:iCs/>");
@@ -545,7 +852,6 @@ function renderInlineRuns(
   };
 
   while (i < s.length) {
-    // 脚注引用 [^key]
     if (s[i] === "[" && s[i + 1] === "^") {
       const end = s.indexOf("]", i + 2);
       if (end > i + 2) {
@@ -555,7 +861,7 @@ function renderInlineRuns(
           flushBuf();
           if (renderedFnIds) renderedFnIds.add(id);
           runs.push(
-            `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="${id}"/></w:r>`,
+            `<w:r><w:rPr><w:rStyle w:val="${xmlEscape(footnoteRefStyleId)}"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="${id}"/></w:r>`,
           );
           i = end + 1;
           continue;
@@ -563,7 +869,6 @@ function renderInlineRuns(
       }
     }
 
-    // 加粗 **...** 支持内部嵌套脚注或斜体
     if (s[i] === "*" && s[i + 1] === "*") {
       const end = s.indexOf("**", i + 2);
       if (end > i + 2) {
@@ -575,6 +880,8 @@ function renderInlineRuns(
             italicDefault,
             sizeHalfPt,
             eastAsiaFont,
+            asciiFont,
+            footnoteRefStyleId,
             renderedFnIds,
           }),
         );
@@ -583,7 +890,6 @@ function renderInlineRuns(
       }
     }
 
-    // 斜体 *...* 支持内部嵌套脚注
     if (s[i] === "*" && s[i + 1] !== "*") {
       const end = s.indexOf("*", i + 1);
       if (end > i + 1) {
@@ -595,6 +901,8 @@ function renderInlineRuns(
             italicDefault: true,
             sizeHalfPt,
             eastAsiaFont,
+            asciiFont,
+            footnoteRefStyleId,
             renderedFnIds,
           }),
         );
@@ -603,7 +911,6 @@ function renderInlineRuns(
       }
     }
 
-    // 行内代码 `...`
     if (s[i] === "`") {
       const end = s.indexOf("`", i + 1);
       if (end > i + 1) {
@@ -623,7 +930,7 @@ function renderInlineRuns(
   return runs.join("");
 }
 
-function buildThreeLineTableXml(block, keyToWordId, cfg, renderedFnIds) {
+function buildThreeLineTableXml(block, keyToWordId, cfg, styleIds, renderedFnIds) {
   const colCount = Math.max(block.header.length, ...block.rows.map((r) => r.length), 1);
   const contentWidth = cfg.pageWidthTwips - cfg.marginLeft - cfg.marginRight;
   const colWidth = Math.floor(contentWidth / colCount);
@@ -643,7 +950,7 @@ function buildThreeLineTableXml(block, keyToWordId, cfg, renderedFnIds) {
     for (let c = 0; c < colCount; c++) {
       const val = cells[c] ?? "";
       tcs.push(
-        `<w:tc><w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:tcBorders>${topBorder}<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>${bottomBorder}<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="${isHeader ? "center" : "left"}"/><w:spacing w:before="60" w:after="60" w:line="260" w:lineRule="auto"/></w:pPr>${renderInlineRuns(val, keyToWordId, { boldDefault: isHeader, sizeHalfPt: cfg.footnoteSizeHalfPt + 2, renderedFnIds })}</w:p></w:tc>`,
+        `<w:tc><w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:tcBorders>${topBorder}<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>${bottomBorder}<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="${isHeader ? "center" : "left"}"/><w:spacing w:before="60" w:after="60" w:line="260" w:lineRule="auto"/></w:pPr>${renderInlineRuns(val, keyToWordId, { boldDefault: isHeader, sizeHalfPt: cfg.footnoteSizeHalfPt + 2, eastAsiaFont: cfg.bodyEastAsiaFont, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p></w:tc>`,
       );
     }
     const trPr = isHeader ? "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" : "<w:trPr><w:cantSplit/></w:trPr>";
@@ -656,6 +963,84 @@ function buildThreeLineTableXml(block, keyToWordId, cfg, renderedFnIds) {
   ].join("");
 
   return `<w:tbl><w:tblPr><w:tblW w:w="${contentWidth}" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders><w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${gridCols}</w:tblGrid>${rowsXml}</w:tbl><w:p><w:pPr><w:spacing w:before="0" w:after="120"/></w:pPr></w:p>`;
+}
+
+function renderBlocksToWordXml(blocks, keyToWordId, cfg, styleIds, renderedFnIds, { explicitFormatting = false } = {}) {
+  const parts = [];
+  const spacingAttr =
+    cfg.lineRule === "exact"
+      ? `w:line="${cfg.lineTwips}" w:lineRule="exact"`
+      : `w:line="${cfg.lineAutoVal}" w:lineRule="auto"`;
+
+  for (const block of blocks) {
+    if (block.type === "title") {
+      parts.push(
+        `<w:p><w:pPr><w:pStyle w:val="${xmlEscape(styleIds.title || "PaperTitle")}"/><w:jc w:val="center"/></w:pPr>${renderInlineRuns(block.text, keyToWordId, { boldDefault: explicitFormatting, sizeHalfPt: explicitFormatting ? cfg.titleSizeHalfPt : null, eastAsiaFont: explicitFormatting ? cfg.headingEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+      );
+    } else if (block.type === "heading") {
+      const lvl = block.level;
+      const stId =
+        lvl === 1
+          ? styleIds.heading1
+          : lvl === 2
+            ? styleIds.heading2
+            : lvl === 3
+              ? styleIds.heading3
+              : styleIds.heading4;
+      const align = lvl === 1 ? cfg.h1Align || "left" : lvl === 2 ? cfg.h2Align || "left" : cfg.h3Align || "left";
+      const sz = lvl === 1 ? cfg.h1SizeHalfPt : lvl === 2 ? cfg.h2SizeHalfPt : cfg.h3SizeHalfPt;
+      const pPrExtra = explicitFormatting
+        ? `<w:keepNext/><w:jc w:val="${align}"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="${lvl === 1 ? 240 : 160}" w:after="${lvl === 1 ? 120 : 80}" ${spacingAttr}/>`
+        : align !== "left"
+          ? `<w:jc w:val="${align}"/>`
+          : "";
+      parts.push(
+        `<w:p><w:pPr><w:pStyle w:val="${xmlEscape(stId)}"/>${pPrExtra}</w:pPr>${renderInlineRuns(block.text, keyToWordId, { boldDefault: explicitFormatting, sizeHalfPt: explicitFormatting ? sz : null, eastAsiaFont: explicitFormatting ? cfg.headingEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+      );
+    } else if (block.type === "abstract" || block.type === "keywords") {
+      const labelRun = `<w:r><w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.quoteSizeHalfPt}"/><w:szCs w:val="${cfg.quoteSizeHalfPt}"/></w:rPr><w:t xml:space="preserve">${xmlEscape(block.label)}</w:t></w:r>`;
+      const contentRuns = renderInlineRuns(block.text, keyToWordId, {
+        sizeHalfPt: cfg.quoteSizeHalfPt,
+        eastAsiaFont: cfg.quoteEastAsiaFont,
+        asciiFont: cfg.bodyAsciiFont,
+        footnoteRefStyleId: styleIds.footnoteReference,
+        renderedFnIds,
+      });
+      parts.push(
+        `<w:p><w:pPr><w:ind w:left="210" w:right="210" w:firstLineChars="200" w:firstLine="400"/><w:spacing w:before="80" w:after="${block.type === "keywords" ? "200" : "80"}" w:line="280" w:lineRule="auto"/></w:pPr>${labelRun}${contentRuns}</w:p>`,
+      );
+    } else if (block.type === "quote") {
+      for (const qLine of block.lines) {
+        const pPr = explicitFormatting
+          ? `<w:pStyle w:val="${xmlEscape(styleIds.normal)}"/><w:jc w:val="both"/><w:ind w:leftChars="200" w:left="420" w:rightChars="100" w:right="210" w:firstLineChars="200" w:firstLine="420"/><w:spacing w:before="80" w:after="80" ${spacingAttr}/>`
+          : `<w:pStyle w:val="StatuteQuote"/>`;
+        parts.push(
+          `<w:p><w:pPr>${pPr}</w:pPr>${renderInlineRuns(qLine, keyToWordId, { sizeHalfPt: explicitFormatting ? cfg.quoteSizeHalfPt : null, eastAsiaFont: explicitFormatting ? cfg.quoteEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+        );
+      }
+    } else if (block.type === "table") {
+      parts.push(buildThreeLineTableXml(block, keyToWordId, cfg, styleIds, renderedFnIds));
+    } else if (block.type === "bibliography") {
+      const pPr = explicitFormatting
+        ? `<w:pStyle w:val="${xmlEscape(styleIds.normal)}"/><w:ind w:left="420" w:hanging="420" w:firstLine="0"/><w:spacing w:before="40" w:after="40" ${spacingAttr}/>`
+        : `<w:pStyle w:val="Bibliography"/>`;
+      parts.push(
+        `<w:p><w:pPr>${pPr}</w:pPr>${renderInlineRuns(block.text, keyToWordId, { sizeHalfPt: explicitFormatting ? cfg.bodySizeHalfPt : null, eastAsiaFont: explicitFormatting ? cfg.bodyEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+      );
+    } else if (block.type === "list_item") {
+      parts.push(
+        `<w:p><w:pPr><w:pStyle w:val="${xmlEscape(styleIds.normal)}"/><w:ind w:left="420" w:hanging="210" w:firstLine="0"/><w:spacing w:before="0" w:after="0" ${spacingAttr}/></w:pPr>${renderInlineRuns(`${block.prefix}${block.text}`, keyToWordId, { sizeHalfPt: explicitFormatting ? cfg.bodySizeHalfPt : null, eastAsiaFont: explicitFormatting ? cfg.bodyEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+      );
+    } else if (block.type === "paragraph") {
+      const pPr = explicitFormatting
+        ? `<w:pStyle w:val="${xmlEscape(styleIds.normal)}"/><w:jc w:val="both"/><w:ind w:firstLineChars="200" w:firstLine="420"/><w:spacing w:before="0" w:after="0" ${spacingAttr}/>`
+        : `<w:pStyle w:val="${xmlEscape(styleIds.normal)}"/>`;
+      parts.push(
+        `<w:p><w:pPr>${pPr}</w:pPr>${renderInlineRuns(block.text, keyToWordId, { sizeHalfPt: explicitFormatting ? cfg.bodySizeHalfPt : null, eastAsiaFont: explicitFormatting ? cfg.bodyEastAsiaFont : null, asciiFont: cfg.bodyAsciiFont, footnoteRefStyleId: styleIds.footnoteReference, renderedFnIds })}</w:p>`,
+      );
+    }
+  }
+  return parts;
 }
 
 function buildStylesXml(cfg) {
@@ -693,19 +1078,19 @@ function buildStylesXml(cfg) {
   <w:style w:type="paragraph" w:styleId="Heading1">
     <w:name w:val="heading 1"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:jc w:val="left"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="240" w:after="120" w:line="300" w:lineRule="auto"/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:pPr><w:keepNext/><w:jc w:val="${xmlEscape(cfg.h1Align || "left")}"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="240" w:after="120" w:line="300" w:lineRule="auto"/><w:outlineLvl w:val="0"/></w:pPr>
     <w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.h1SizeHalfPt}"/><w:szCs w:val="${cfg.h1SizeHalfPt}"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading2">
     <w:name w:val="heading 2"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:jc w:val="left"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="180" w:after="80" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="1"/></w:pPr>
+    <w:pPr><w:keepNext/><w:jc w:val="${xmlEscape(cfg.h2Align || "left")}"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="180" w:after="80" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="1"/></w:pPr>
     <w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.h2SizeHalfPt}"/><w:szCs w:val="${cfg.h2SizeHalfPt}"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading3">
     <w:name w:val="heading 3"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:jc w:val="left"/><w:ind w:firstLineChars="200" w:firstLine="420"/><w:spacing w:before="120" w:after="60" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="2"/></w:pPr>
+    <w:pPr><w:keepNext/><w:jc w:val="${xmlEscape(cfg.h3Align || "left")}"/><w:ind w:firstLineChars="200" w:firstLine="420"/><w:spacing w:before="120" w:after="60" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="2"/></w:pPr>
     <w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.h3SizeHalfPt}"/><w:szCs w:val="${cfg.h3SizeHalfPt}"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading4">
@@ -737,14 +1122,19 @@ function buildStylesXml(cfg) {
 </w:styles>`;
 }
 
-function buildFootnotesXml(footnotes, cfg) {
+function buildFootnotesXml(footnotes, cfg, { footnoteTextStyleId = "FootnoteText", footnoteRefStyleId = "FootnoteReference" } = {}) {
   const fnNodes = footnotes
     .map((fn) => {
-      const textRuns = renderInlineRuns(fn.text, new Map(), { sizeHalfPt: cfg.footnoteSizeHalfPt });
+      const textRuns = renderInlineRuns(fn.text, new Map(), {
+        sizeHalfPt: cfg.footnoteSizeHalfPt,
+        eastAsiaFont: cfg.bodyEastAsiaFont,
+        asciiFont: cfg.bodyAsciiFont,
+        footnoteRefStyleId,
+      });
       return `  <w:footnote w:id="${fn.id}">
     <w:p>
-      <w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>
-      <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+      <w:pPr><w:pStyle w:val="${xmlEscape(footnoteTextStyleId)}"/></w:pPr>
+      <w:r><w:rPr><w:rStyle w:val="${xmlEscape(footnoteRefStyleId)}"/></w:rPr><w:footnoteRef/></w:r>
       <w:r><w:rPr><w:sz w:val="${cfg.footnoteSizeHalfPt}"/><w:szCs w:val="${cfg.footnoteSizeHalfPt}"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>
       ${textRuns}
     </w:p>
@@ -769,6 +1159,7 @@ function buildSettingsXml(cfg) {
   const numRestart = cfg.footnoteRestart === "continuous" ? "continuous" : "eachPage";
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:updateFields w:val="true"/>
   <w:footnotePr>
     <w:numFmt w:val="${numFmt}"/>
     <w:numRestart w:val="${numRestart}"/>
@@ -813,53 +1204,329 @@ function buildFooterXml(showPageNum, cfg) {
 </w:ftr>`;
 }
 
+function replaceParagraphTextPreservingStyle(pXml, newText) {
+  const openTag = pXml.match(/^<w:p\b[^>]*>/)?.[0] || "<w:p>";
+  const pPr = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+  const firstRPr = pXml.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
+  return `${openTag}${pPr}<w:r>${firstRPr}<w:t xml:space="preserve">${xmlEscape(newText)}</w:t></w:r></w:p>`;
+}
+
+function ensureTemplateFootnoteInfra(entries, footnotesXml, cfg, styleIds) {
+  entries.set("word/footnotes.xml", Buffer.from(footnotesXml, "utf8"));
+
+  // 注册 Content_Types
+  const ctKey = "[Content_Types].xml";
+  let ctXml = entries.get(ctKey)?.toString("utf8") || "";
+  if (ctXml && !/PartName="\/word\/footnotes\.xml"/i.test(ctXml)) {
+    const override = `  <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>\n`;
+    ctXml = ctXml.replace(/<\/Types>\s*$/, `${override}</Types>`);
+    entries.set(ctKey, Buffer.from(ctXml, "utf8"));
+  }
+
+  // 注册 document.xml.rels
+  const relsKey = "word/_rels/document.xml.rels";
+  let relsXml = entries.get(relsKey)?.toString("utf8") || "";
+  if (relsXml && !/relationships\/footnotes"/i.test(relsXml)) {
+    const ids = [...relsXml.matchAll(/Id="rId(\d+)"/g)].map((m) => Number(m[1]));
+    const nextId = (ids.length > 0 ? Math.max(...ids) : 0) + 1;
+    const rel = `  <Relationship Id="rId${nextId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>\n`;
+    relsXml = relsXml.replace(/<\/Relationships>\s*$/, `${rel}</Relationships>`);
+    entries.set(relsKey, Buffer.from(relsXml, "utf8"));
+  }
+
+  // 补齐 styles.xml 缺失的脚注样式
+  const stylesKey = "word/styles.xml";
+  let stylesXml = entries.get(stylesKey)?.toString("utf8") || "";
+  if (stylesXml) {
+    let added = "";
+    if (!styleIds.existedFootnoteText) {
+      added += `  <w:style w:type="paragraph" w:styleId="${xmlEscape(styleIds.footnoteText)}"><w:name w:val="footnote text"/><w:pPr><w:jc w:val="both"/><w:ind w:firstLineChars="0" w:firstLine="0"/><w:spacing w:before="0" w:after="40" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.bodyEastAsiaFont)}"/><w:sz w:val="${cfg.footnoteSizeHalfPt}"/><w:szCs w:val="${cfg.footnoteSizeHalfPt}"/></w:rPr></w:style>\n`;
+    }
+    if (!styleIds.existedFootnoteReference) {
+      added += `  <w:style w:type="character" w:styleId="${xmlEscape(styleIds.footnoteReference)}"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>\n`;
+    }
+    if (added) {
+      stylesXml = stylesXml.replace(/<\/w:styles>\s*$/, `${added}</w:styles>`);
+      entries.set(stylesKey, Buffer.from(stylesXml, "utf8"));
+    }
+  }
+
+  // 更新 settings.xml 脚注编号策略与自动更新目录域
+  const settingsKey = "word/settings.xml";
+  const numFmt = cfg.footnoteFmt === "decimal" ? "decimal" : "decimalEnclosedCircle";
+  const numRestart = cfg.footnoteRestart === "continuous" ? "continuous" : "eachPage";
+  const footnotePrBlock = `<w:footnotePr><w:numFmt w:val="${numFmt}"/><w:numRestart w:val="${numRestart}"/><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>`;
+  let settingsXml = entries.get(settingsKey)?.toString("utf8") || "";
+  if (settingsXml) {
+    if (/<w:footnotePr\b[\s\S]*?<\/w:footnotePr>/.test(settingsXml)) {
+      settingsXml = settingsXml.replace(/<w:footnotePr\b[\s\S]*?<\/w:footnotePr>/, footnotePrBlock);
+    } else {
+      settingsXml = settingsXml.replace(/<\/w:settings>\s*$/, `  ${footnotePrBlock}\n</w:settings>`);
+    }
+    if (!/<w:updateFields\b/.test(settingsXml)) {
+      settingsXml = settingsXml.replace(/<\/w:settings>\s*$/, `  <w:updateFields w:val="true"/>\n</w:settings>`);
+    }
+    entries.set(settingsKey, Buffer.from(settingsXml, "utf8"));
+  } else {
+    entries.set(settingsKey, Buffer.from(buildSettingsXml(cfg), "utf8"));
+  }
+}
+
+export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = {}) {
+  const presetName = options.preset || "thesis";
+  if (!PRESETS[presetName]) {
+    throw new Error(`不支持的排版预设: ${presetName}，支持 journal 或 thesis`);
+  }
+  const entries = readZipEntries(templateBuffer);
+  const docBuf = entries.get("word/document.xml");
+  if (!docBuf) throw new Error("模板缺少 word/document.xml");
+  const docXml = docBuf.toString("utf8");
+  const stylesXml = entries.get("word/styles.xml")?.toString("utf8") || "";
+  const templateStyleInfo = parseTemplateStyles(stylesXml);
+  const templatePage = parsePageSetupFromDocument(docXml);
+
+  const cfg = {
+    ...PRESETS[presetName],
+    ...(templatePage?.pageWidthTwips ? { pageWidthTwips: templatePage.pageWidthTwips } : {}),
+    ...(templatePage?.pageHeightTwips ? { pageHeightTwips: templatePage.pageHeightTwips } : {}),
+    ...(templatePage?.marginsTwips?.left ? { marginLeft: templatePage.marginsTwips.left } : {}),
+    ...(templatePage?.marginsTwips?.right ? { marginRight: templatePage.marginsTwips.right } : {}),
+    ...(templatePage?.marginsTwips?.top ? { marginTop: templatePage.marginsTwips.top } : {}),
+    ...(templatePage?.marginsTwips?.bottom ? { marginBottom: templatePage.marginsTwips.bottom } : {}),
+    ...(options.styleConfig || {}),
+  };
+  if (options.footnoteRestart) {
+    if (!["page", "continuous"].includes(options.footnoteRestart)) {
+      throw new Error(`不支持的 --footnote-restart: ${options.footnoteRestart}`);
+    }
+    cfg.footnoteRestart = options.footnoteRestart;
+  }
+  if (options.footnoteFmt) {
+    if (!["circle", "decimal"].includes(options.footnoteFmt)) {
+      throw new Error(`不支持的 --footnote-fmt: ${options.footnoteFmt}`);
+    }
+    cfg.footnoteFmt = options.footnoteFmt;
+  }
+
+  const parsed = parseMarkdownPaper(markdown, { allowDraft: Boolean(options.allowDraft) });
+  if (parsed.errors.length > 0) {
+    const err = new Error(parsed.errors.join("；"));
+    err.validationErrors = parsed.errors;
+    throw err;
+  }
+
+  const tmap = options.templateMap || {};
+  const skipFrontMatter = tmap.skipFrontMatter !== false;
+  const blocksToInject = skipFrontMatter
+    ? parsed.blocks.filter((b) => b.type !== "title" && b.type !== "abstract" && b.type !== "keywords")
+    : parsed.blocks;
+
+  const styleIds = {
+    normal: tmap.styleIds?.normal || templateStyleInfo.mapped.normal,
+    title: tmap.styleIds?.title || templateStyleInfo.mapped.heading1,
+    heading1: tmap.styleIds?.heading1 || templateStyleInfo.mapped.heading1,
+    heading2: tmap.styleIds?.heading2 || templateStyleInfo.mapped.heading2,
+    heading3: tmap.styleIds?.heading3 || templateStyleInfo.mapped.heading3,
+    heading4: tmap.styleIds?.heading4 || templateStyleInfo.mapped.heading4,
+    footnoteText: templateStyleInfo.mapped.footnoteText || "FootnoteText",
+    footnoteReference: templateStyleInfo.mapped.footnoteReference || "FootnoteReference",
+    existedFootnoteText: Boolean(templateStyleInfo.mapped.footnoteText),
+    existedFootnoteReference: Boolean(templateStyleInfo.mapped.footnoteReference),
+  };
+
+  const renderedFnIds = new Set();
+  const injectedXmlParts = renderBlocksToWordXml(blocksToInject, parsed.keyToWordId, cfg, styleIds, renderedFnIds, {
+    explicitFormatting: true,
+  });
+
+  // 如正文跳过摘要/标题但它们含脚注，则报错提示把脚注放正文或设 skipFrontMatter=false
+  const missingRendered = parsed.footnotes.filter((f) => !renderedFnIds.has(f.id));
+  if (missingRendered.length > 0) {
+    throw new Error(
+      `模板注入校验失败：脚注 ${missingRendered.map((f) => `[^${f.key}]`).join(", ")} 位于被跳过的标题/摘要区而未渲染到正文，请移入正文或在 template-map 中设置 skipFrontMatter: false`,
+    );
+  }
+
+  const { prefix, elements, suffix } = splitBodyChildren(docXml);
+  const working = elements.map((el) => ({ ...el }));
+
+  // 1. 按索引更新封面/摘要/关键词等模板段落，保留原段落字体字号样式
+  if (Array.isArray(tmap.paragraphUpdates)) {
+    for (const upd of tmap.paragraphUpdates) {
+      const idx = Number(upd.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= working.length) {
+        throw new Error(`template-map 中 paragraphUpdates 索引越界: ${upd.index}`);
+      }
+      if (working[idx].tag !== "w:p") {
+        throw new Error(`template-map 中索引 ${idx} 不是段落节点，实际为 ${working[idx].tag}`);
+      }
+      working[idx].xml = replaceParagraphTextPreservingStyle(working[idx].xml, upd.text);
+      working[idx].text = String(upd.text || "");
+    }
+  }
+
+  // 2. 按文本匹配更新段落内容
+  if (Array.isArray(tmap.textReplacements)) {
+    for (const rep of tmap.textReplacements) {
+      const findStr = String(rep.find || "");
+      if (!findStr) continue;
+      let matched = 0;
+      for (const el of working) {
+        if (el.tag === "w:p" && el.text.includes(findStr)) {
+          const nextText = el.text.split(findStr).join(String(rep.replace ?? ""));
+          el.xml = replaceParagraphTextPreservingStyle(el.xml, nextText);
+          el.text = nextText;
+          matched += 1;
+          if (!rep.replaceAll) break;
+        }
+      }
+      if (matched === 0 && rep.required) {
+        throw new Error(`template-map 未找到必需的替换锚点文本: "${findStr}"`);
+      }
+    }
+  }
+
+  const matchesAnchor = (elText, query) => {
+    const q = String(query || "").trim();
+    if (!q) return false;
+    if (elText.includes(q)) return true;
+    const compactText = elText.replace(/\s+/g, "");
+    const compactQ = q.replace(/\s+/g, "");
+    return Boolean(compactQ) && compactText.includes(compactQ);
+  };
+
+  // 3. 定位正文注入区间
+  let bodyStart = -1;
+  let bodyEnd = -1;
+  const placeholderIdx = working.findIndex((el) => el.text.includes("{{BODY}}"));
+  if (tmap.bodyRange) {
+    const br = tmap.bodyRange;
+    if (Number.isInteger(br.startIndex) && Number.isInteger(br.endIndex)) {
+      bodyStart = br.startIndex;
+      bodyEnd = br.endIndex;
+    } else if (br.startText) {
+      bodyStart = working.findIndex((el) => matchesAnchor(el.text, br.startText));
+      if (bodyStart < 0) throw new Error(`template-map 未找到 bodyRange.startText: "${br.startText}"`);
+      if (br.endText) {
+        const endPos = working.findIndex((el, i) => i > bodyStart && matchesAnchor(el.text, br.endText));
+        if (endPos < 0) throw new Error(`template-map 未找到 bodyRange.endText: "${br.endText}"`);
+        bodyEnd = endPos - 1;
+      } else {
+        const lastSectIdx = working.findIndex((el, i) => i > bodyStart && el.tag === "w:sectPr");
+        bodyEnd = lastSectIdx > 0 ? lastSectIdx - 1 : working.length - 1;
+      }
+    }
+  } else if (placeholderIdx >= 0) {
+    bodyStart = placeholderIdx;
+    bodyEnd = placeholderIdx;
+  } else {
+    // 默认插入在文档末尾 <w:sectPr> 之前
+    const lastSectIdx = working.findLastIndex((el) => el.tag === "w:sectPr");
+    bodyStart = lastSectIdx >= 0 ? lastSectIdx : working.length;
+    bodyEnd = bodyStart - 1;
+  }
+
+  if (bodyStart < 0 || bodyStart > working.length || bodyEnd >= working.length || bodyEnd < bodyStart - 1) {
+    throw new Error(`无效的模板正文注入区间: [${bodyStart}, ${bodyEnd}]`);
+  }
+
+  // 构造删除集合，绝不误删末尾 w:sectPr
+  const removeSet = new Set();
+  if (Array.isArray(tmap.removeRanges)) {
+    for (const rr of tmap.removeRanges) {
+      let rs = Number.isInteger(rr.startIndex) ? rr.startIndex : -1;
+      let re = Number.isInteger(rr.endIndex) ? rr.endIndex : -1;
+      if (rs < 0 && rr.startText) {
+        rs = working.findIndex((el) => matchesAnchor(el.text, rr.startText));
+      }
+      if (rs >= 0) {
+        if (re < 0 && rr.endText) {
+          const ep = working.findIndex((el, i) => i >= rs && matchesAnchor(el.text, rr.endText));
+          re = ep >= 0 ? ep : rs;
+        }
+        if (re < 0) {
+          const lastSectIdx = working.findLastIndex((el) => el.tag === "w:sectPr");
+          re = lastSectIdx > rs ? lastSectIdx - 1 : working.length - 1;
+        }
+        for (let k = rs; k <= re && k < working.length; k++) {
+          if (working[k].tag !== "w:sectPr") removeSet.add(k);
+        }
+      }
+    }
+  }
+
+  const finalXmlList = [];
+  let inserted = false;
+  for (let i = 0; i < working.length; i++) {
+    if (i === bodyStart && !inserted) {
+      finalXmlList.push(...injectedXmlParts);
+      inserted = true;
+    }
+    if (i >= bodyStart && i <= bodyEnd) {
+      if (working[i].tag === "w:sectPr") finalXmlList.push(working[i].xml);
+      continue;
+    }
+    if (removeSet.has(i)) continue;
+    finalXmlList.push(working[i].xml);
+  }
+  if (!inserted) {
+    finalXmlList.push(...injectedXmlParts);
+  }
+
+  const nextDocXml = `${prefix}\n${finalXmlList.join("\n")}\n${suffix}`;
+  entries.set("word/document.xml", Buffer.from(nextDocXml, "utf8"));
+
+  const footnotesXml = buildFootnotesXml(parsed.footnotes, cfg, {
+    footnoteTextStyleId: styleIds.footnoteText,
+    footnoteRefStyleId: styleIds.footnoteReference,
+  });
+  ensureTemplateFootnoteInfra(entries, footnotesXml, cfg, styleIds);
+
+  const zipEntries = [...entries.entries()].map(([name, data]) => ({ name, data }));
+  const zipBuffer = buildZipBuffer(zipEntries);
+
+  return {
+    buffer: zipBuffer,
+    meta: {
+      mode: "template_inject",
+      preset: presetName,
+      title: parsed.title,
+      injectedBlockCount: blocksToInject.length,
+      footnoteCount: parsed.footnotes.length,
+      footnoteRestart: cfg.footnoteRestart,
+      footnoteFmt: cfg.footnoteFmt,
+      bodyRange: { startIndex: bodyStart, endIndex: bodyEnd },
+      resolvedStyleIds: {
+        normal: styleIds.normal,
+        heading1: styleIds.heading1,
+        heading2: styleIds.heading2,
+        heading3: styleIds.heading3,
+        footnoteText: styleIds.footnoteText,
+        footnoteReference: styleIds.footnoteReference,
+      },
+      pendingCount: parsed.pendingMarkers.length,
+      draftMode: Boolean(options.allowDraft && parsed.pendingMarkers.length > 0),
+      warnings: parsed.warnings.length > 0 ? parsed.warnings : undefined,
+    },
+  };
+}
+
 function buildDocumentXml(parsed, cfg, renderedFnIds) {
   const numFmt = cfg.footnoteFmt === "decimal" ? "decimal" : "decimalEnclosedCircle";
   const numRestart = cfg.footnoteRestart === "continuous" ? "continuous" : "eachPage";
-  const bodyParts = [];
-
-  for (const block of parsed.blocks) {
-    if (block.type === "title") {
-      bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="PaperTitle"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-      );
-    } else if (block.type === "heading") {
-      const styleId = `Heading${block.level}`;
-      bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-      );
-    } else if (block.type === "abstract" || block.type === "keywords") {
-      const labelRun = `<w:r><w:rPr><w:rFonts w:ascii="${xmlEscape(cfg.bodyAsciiFont)}" w:hAnsi="${xmlEscape(cfg.bodyAsciiFont)}" w:eastAsia="${xmlEscape(cfg.headingEastAsiaFont)}"/><w:b/><w:sz w:val="${cfg.quoteSizeHalfPt}"/><w:szCs w:val="${cfg.quoteSizeHalfPt}"/></w:rPr><w:t xml:space="preserve">${xmlEscape(block.label)}</w:t></w:r>`;
-      const contentRuns = renderInlineRuns(block.text, parsed.keyToWordId, {
-        sizeHalfPt: cfg.quoteSizeHalfPt,
-        eastAsiaFont: cfg.quoteEastAsiaFont,
-        renderedFnIds,
-      });
-      bodyParts.push(
-        `<w:p><w:pPr><w:ind w:left="210" w:right="210" w:firstLineChars="200" w:firstLine="400"/><w:spacing w:before="80" w:after="${block.type === "keywords" ? "200" : "80"}" w:line="280" w:lineRule="auto"/></w:pPr>${labelRun}${contentRuns}</w:p>`,
-      );
-    } else if (block.type === "quote") {
-      for (const qLine of block.lines) {
-        bodyParts.push(
-          `<w:p><w:pPr><w:pStyle w:val="StatuteQuote"/></w:pPr>${renderInlineRuns(qLine, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-        );
-      }
-    } else if (block.type === "table") {
-      bodyParts.push(buildThreeLineTableXml(block, parsed.keyToWordId, cfg, renderedFnIds));
-    } else if (block.type === "bibliography") {
-      bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-      );
-    } else if (block.type === "list_item") {
-      bodyParts.push(
-        `<w:p><w:pPr><w:ind w:left="420" w:hanging="210" w:firstLine="0"/></w:pPr>${renderInlineRuns(`${block.prefix}${block.text}`, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-      );
-    } else if (block.type === "paragraph") {
-      bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>${renderInlineRuns(block.text, parsed.keyToWordId, { renderedFnIds })}</w:p>`,
-      );
-    }
-  }
+  const styleIds = {
+    normal: "Normal",
+    title: "PaperTitle",
+    heading1: "Heading1",
+    heading2: "Heading2",
+    heading3: "Heading3",
+    heading4: "Heading4",
+    footnoteText: "FootnoteText",
+    footnoteReference: "FootnoteReference",
+  };
+  const bodyParts = renderBlocksToWordXml(parsed.blocks, parsed.keyToWordId, cfg, styleIds, renderedFnIds, {
+    explicitFormatting: false,
+  });
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -881,6 +1548,9 @@ function buildDocumentXml(parsed, cfg, renderedFnIds) {
 }
 
 export function buildDocxBuffer(markdown, options = {}) {
+  if (options.templateBuffer) {
+    return buildDocxFromTemplateBuffer(markdown, options.templateBuffer, options);
+  }
   const presetName = options.preset || "journal";
   if (!PRESETS[presetName]) {
     throw new Error(`不支持的排版预设: ${presetName}，支持 journal 或 thesis`);
@@ -964,6 +1634,7 @@ export function buildDocxBuffer(markdown, options = {}) {
   return {
     buffer: zipBuffer,
     meta: {
+      mode: "standalone",
       preset: presetName,
       title: parsed.title,
       blockCount: parsed.blocks.length,
@@ -987,7 +1658,8 @@ export function exportMarkdownToDocx(inputPath, outputPath, options = {}) {
     throw new Error(`输出文件已存在，默认拒绝覆盖，如需替换请传入 --overwrite: ${absOut}`);
   }
   const markdown = decodeBufferSmart(fs.readFileSync(absIn));
-  const { buffer, meta } = buildDocxBuffer(markdown, options);
+  const templateBuffer = options.templatePath ? fs.readFileSync(path.resolve(options.templatePath)) : undefined;
+  const { buffer, meta } = buildDocxBuffer(markdown, { ...options, templateBuffer });
 
   const outDir = path.dirname(absOut);
   fs.mkdirSync(outDir, { recursive: true });
@@ -1019,6 +1691,7 @@ export function exportMarkdownToDocx(inputPath, outputPath, options = {}) {
     ok: true,
     inputPath: absIn,
     outputPath: absOut,
+    templatePath: options.templatePath ? path.resolve(options.templatePath) : undefined,
     sizeBytes: buffer.length,
     ...meta,
   };
@@ -1028,7 +1701,10 @@ function parseCli(argv) {
   const opts = {
     input: null,
     out: null,
-    preset: "journal",
+    inspectTemplate: null,
+    templatePath: null,
+    templateMapPath: null,
+    preset: undefined,
     footnoteRestart: undefined,
     footnoteFmt: undefined,
     styleConfigPath: null,
@@ -1044,6 +1720,9 @@ function parseCli(argv) {
     else if (a === "--allow-draft") opts.allowDraft = true;
     else if (a === "--overwrite") opts.overwrite = true;
     else if (a === "--json") opts.asJson = true;
+    else if (a === "--inspect-template") opts.inspectTemplate = argv[++i];
+    else if (a === "--template") opts.templatePath = argv[++i];
+    else if (a === "--template-map") opts.templateMapPath = argv[++i];
     else if (a === "--out") opts.out = argv[++i];
     else if (a === "--preset") opts.preset = argv[++i];
     else if (a === "--footnote-restart") opts.footnoteRestart = argv[++i];
@@ -1064,16 +1743,36 @@ function main() {
     console.error(`参数错误: ${err.message}`);
     process.exit(2);
   }
-  if (opts.help || !opts.input || !opts.out) {
+  if (opts.help) {
     console.log(USAGE);
-    process.exit(opts.help ? 0 : 2);
+    process.exit(0);
+  }
+  if (opts.inspectTemplate) {
+    try {
+      const info = inspectDocxTemplate(opts.inspectTemplate);
+      console.log(JSON.stringify(info, null, 2));
+      process.exit(0);
+    } catch (err) {
+      console.error(JSON.stringify({ ok: false, error: err.message }, null, 2));
+      process.exit(1);
+    }
+  }
+  if (!opts.input || !opts.out) {
+    console.log(USAGE);
+    process.exit(2);
   }
   try {
     const styleConfig = opts.styleConfigPath
       ? JSON.parse(decodeBufferSmart(fs.readFileSync(path.resolve(opts.styleConfigPath))))
       : undefined;
+    const templateMap = opts.templateMapPath
+      ? JSON.parse(decodeBufferSmart(fs.readFileSync(path.resolve(opts.templateMapPath))))
+      : undefined;
+    const effectivePreset = opts.preset || (opts.templatePath ? "thesis" : "journal");
     const res = exportMarkdownToDocx(opts.input, opts.out, {
-      preset: opts.preset,
+      preset: effectivePreset,
+      templatePath: opts.templatePath,
+      templateMap,
       footnoteRestart: opts.footnoteRestart,
       footnoteFmt: opts.footnoteFmt,
       styleConfig,
@@ -1085,7 +1784,7 @@ function main() {
       console.log(JSON.stringify(res, null, 2));
     } else {
       console.log(
-        `[OK] 已导出 Word 文档: ${res.outputPath} (${res.sizeBytes} bytes, 预设=${res.preset}, 真实脚注=${res.footnoteCount} 条, 编号=${res.footnoteRestart}/${res.footnoteFmt})`,
+        `[OK] 已导出 Word 文档: ${res.outputPath} (${res.sizeBytes} bytes, 模式=${res.mode}, 预设=${res.preset}, 真实脚注=${res.footnoteCount} 条, 编号=${res.footnoteRestart}/${res.footnoteFmt})`,
       );
     }
   } catch (err) {

@@ -5,8 +5,8 @@
 - 学术文献检索：协同 `cnki-search` 检索中国知网，支持 CSSCI、北大核心与 2024–2026 CLSCI 名录筛选、无 DOI 引文生成、RIS/BibTeX 导出、期刊影响因子与最新目录查询及 PDF/CAJ 验真下载。
 - 规范与判例检索：协同 `pkulaw-search` 检索北大法宝，遇限流或无浏览器环境时由 `yuandian.mjs` 自动回退至元典智库 MCP，支持法律规范版本核验、司法判例多维筛选与全文结构提取。
 - 文献管理联动：选配 `zotero-mcp-server`，写入前经 `ensure-zotero` 与 `zotero_write_capabilities` 核验本地就绪状态，未安装或未授权时自动导出标准 `.ris` 与 `.bib` 文件。
-- 去 AI 与质量门禁：内置 `references/source-verbatim.md` 原始逐字稿、`references/de_ai_law_style.md` 润色规范及零依赖门禁脚本 `scripts/check-paper.mjs`，在正文、摘要、引注与合稿阶段自动检测违规表达、脚注脱节与残留占位。
-- Word 成稿直出：内置零依赖原生 OOXML 导出脚本 `scripts/export-docx.mjs`，直接将 Markdown 论文转为带真实 Word 页下注、三线表、法条引用块与悬挂缩进参考文献的 `.docx` 文档，支持 `journal` 法学期刊预设、`thesis` 学位论文预设及自定义 `--style-config` 样式。
+- 去 AI 与质量门禁：内置 `references/source-verbatim.md` 原始逐字稿、`references/de_ai_law_style.md` 润色规范及零依赖门禁脚本 `scripts/check-paper.mjs`，支持 `--rules-config <json>` 按高校或目标刊细则动态调整摘要字数、关键词数、引注体例及最低文献篇数校验。
+- Word 成稿直出与高校模板套用：内置零依赖原生 OOXML 导出脚本 `scripts/export-docx.mjs`，既支持 `journal`/`thesis` 独立直出，也支持 `--inspect-template <school.docx>` 与 `--template <school.docx> --template-map <map.json>` 直接往学校 Word 模板中注入正文、三线表、法条引用块与真实 `word/footnotes.xml` 页下注，完整保留封面、校徽、声明页、分节页码与目录域。
 
 ## 10-Agent 分工
 

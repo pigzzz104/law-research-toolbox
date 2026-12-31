@@ -19,6 +19,7 @@ const USAGE = `法学论文写作去 AI 与合规门禁检查脚本 (check-paper
   --cite-style <style>   法学脚注体例: clsci 默认 | faxuejia 允许刊名前加“载”
   --gbt-version <ver>    GB/T 7714 版本标签: 2015 默认 | 2025
   --paper-type <type>    论文类型: doctrinal 默认 | empirical 实证研究
+  --rules-config <json>  自定义校规或刊规覆盖配置文件路径
   --allow-pending        存在待核验或待核引文页标记时不视为阻塞项
   --json                 以 JSON 格式输出完整报告
   --help                 显示帮助信息
@@ -122,6 +123,7 @@ function parseArgs(argv) {
     citeStyle: "clsci",
     gbtVersion: "2015",
     paperType: "doctrinal",
+    rulesConfigPath: null,
     allowPending: false,
     asJson: false,
     help: false,
@@ -136,6 +138,7 @@ function parseArgs(argv) {
     else if (a === "--cite-style") opts.citeStyle = argv[++i];
     else if (a === "--gbt-version") opts.gbtVersion = argv[++i];
     else if (a === "--paper-type") opts.paperType = argv[++i];
+    else if (a === "--rules-config") opts.rulesConfigPath = argv[++i];
     else if (!a.startsWith("-") || a === "-") opts.target = a;
     else throw new Error(`未知选项: ${a}`);
   }
@@ -292,7 +295,7 @@ function splitSections(lines, allowBareCitations = false) {
   return sec;
 }
 
-function checkBody(items, fails, warns) {
+function checkBody(items, fails, warns, rulesCfg = {}) {
   let stiffTotal = 0;
   let charTotal = 0;
   let aiPunct = 0;
@@ -301,6 +304,8 @@ function checkBody(items, fails, warns) {
   const benwenHits = [];
   const countryTerms = new Set();
   let consecutiveFakeRanks = 0;
+  const exemptSet = new Set(Array.isArray(rulesCfg.exemptPhrases) ? rulesCfg.exemptPhrases : []);
+  const extraBanned = Array.isArray(rulesCfg.extraBannedPhrases) ? rulesCfg.extraBannedPhrases : [];
 
   for (const [lineNo, tag, raw] of items) {
     if (STATUTE_BLOCK_RE.test(raw) || TABLE_LINE_RE.test(raw)) {
@@ -308,13 +313,23 @@ function checkBody(items, fails, warns) {
       continue;
     }
     const plain = raw.replace(/[*_`]/g, "");
-    const scanText = plain.replace(PROTECTED_QUOTE_RE, (m) => " ".repeat(m.length));
+    let scanText = plain.replace(PROTECTED_QUOTE_RE, (m) => " ".repeat(m.length));
+    for (const ex of exemptSet) {
+      if (ex) scanText = scanText.split(String(ex)).join(" ".repeat(String(ex).length));
+    }
 
     for (const { rule, label, re } of BANNED_PHRASES) {
       re.lastIndex = 0;
       let m;
       while ((m = re.exec(scanText)) !== null) {
         fails.push(makeHit(lineNo, rule, `命中${label}：${m[0]}`, plain));
+      }
+    }
+    for (const extra of extraBanned) {
+      if (!extra) continue;
+      const phrase = String(extra);
+      if (scanText.includes(phrase)) {
+        fails.push(makeHit(lineNo, "CUSTOM.BANNED", `命中校规或刊规禁用表述：${phrase}`, plain));
       }
     }
 
@@ -415,20 +430,29 @@ function checkBody(items, fails, warns) {
   }
 }
 
-function checkAbstract(absItems, kwItems, paperType, fails, warns) {
+function checkAbstract(absItems, kwItems, paperType, fails, warns, rulesCfg = {}) {
   if (absItems.length === 0) return;
-  if (absItems.length > 1) {
+  const minChars = Number.isFinite(Number(rulesCfg.abstractMinChars)) ? Number(rulesCfg.abstractMinChars) : 200;
+  const maxChars = Number.isFinite(Number(rulesCfg.abstractMaxChars)) ? Number(rulesCfg.abstractMaxChars) : 300;
+  const allowMultiPara = Boolean(rulesCfg.abstractAllowMultiPara);
+  const allowBenwen = Boolean(rulesCfg.abstractAllowBenwen);
+  const kwMin = Number.isFinite(Number(rulesCfg.keywordsMin)) ? Number(rulesCfg.keywordsMin) : 3;
+  const kwMax = Number.isFinite(Number(rulesCfg.keywordsMax)) ? Number(rulesCfg.keywordsMax) : 5;
+
+  if (!allowMultiPara && absItems.length > 1) {
     fails.push(makeHit(absItems[1][0], "ABS.2", `摘要应为单段落，当前共 ${absItems.length} 段`, absItems[1][1]));
   }
   const full = absItems.map(([, t]) => t.trim()).join("");
   const ln = absItems[0][0];
   const count = full.replace(/\s+/g, "").length;
-  if (count < 200 || count > 300) {
-    fails.push(makeHit(ln, "ABS.1", `摘要字数应在 200 至 300 字之间，当前 ${count} 字`, full));
+  if (count < minChars || count > maxChars) {
+    fails.push(makeHit(ln, "ABS.1", `摘要字数应在 ${minChars} 至 ${maxChars} 字之间，当前 ${count} 字`, full));
   }
-  const forb = full.match(/本文|笔者|本人|作者认为/);
-  if (forb) {
-    fails.push(makeHit(ln, "ABS.3", `摘要不得出现第一人称或元主语“${forb[0]}”`, full));
+  if (!allowBenwen) {
+    const forb = full.match(/本文|笔者|本人|作者认为/);
+    if (forb) {
+      fails.push(makeHit(ln, "ABS.3", `摘要不得出现第一人称或元主语“${forb[0]}”`, full));
+    }
   }
   if (/[？！?!]/.test(full)) {
     fails.push(makeHit(ln, "ABS.4", "摘要应全部使用陈述句，不得出现问号或感叹号", full));
@@ -439,8 +463,8 @@ function checkAbstract(absItems, kwItems, paperType, fails, warns) {
   if (kwItems.length > 0) {
     const [kLn, kTxt] = kwItems[0];
     const kws = kTxt.split(/[;；、，,\s]+/).map((x) => x.trim()).filter(Boolean);
-    if (kws.length < 3 || kws.length > 5) {
-      warns.push(makeHit(kLn, "ABS.5", `关键词建议为 3 至 5 个实体词，当前 ${kws.length} 个`, kTxt));
+    if (kws.length < kwMin || kws.length > kwMax) {
+      warns.push(makeHit(kLn, "ABS.5", `关键词数量建议在 ${kwMin} 至 ${kwMax} 个之间，当前 ${kws.length} 个`, kTxt));
     }
   }
 }
@@ -558,9 +582,10 @@ function checkFootnoteLinkage(lines, fails, { requireRefs = true } = {}) {
   }
 }
 
-function checkGbt7714(refs, gbtVersion, fails, warns) {
+function checkGbt7714(refs, gbtVersion, fails, warns, rulesCfg = {}) {
   let expected = 1;
   const seenBodies = new Set();
+  let foreignCount = 0;
   for (const [ln, raw] of refs) {
     const s = raw.trim();
     if (DOI_RE.test(s)) {
@@ -585,9 +610,20 @@ function checkGbt7714(refs, gbtVersion, fails, warns) {
       fails.push(makeHit(ln, "GBT.4", "存在重复参考文献条目", s));
     }
     seenBodies.add(norm);
+    if (!/[\u4e00-\u9fff]/.test(body) && (body.match(/[A-Za-z]{2,}/g) || []).length >= 3) {
+      foreignCount += 1;
+    }
     if (!body.endsWith(".")) {
       warns.push(makeHit(ln, "GBT.5", "GB/T 7714 条目建议以英文句点收尾", s));
     }
+  }
+  const minRefs = Number(rulesCfg.minReferences || 0);
+  if (minRefs > 0 && seenBodies.size < minRefs) {
+    fails.push(makeHit(0, "CUSTOM.MIN_REFS", `参考文献总篇数不足校规要求：至少 ${minRefs} 篇，当前 ${seenBodies.size} 篇`, ""));
+  }
+  const minForeign = Number(rulesCfg.minForeignReferences || 0);
+  if (minForeign > 0 && foreignCount < minForeign) {
+    fails.push(makeHit(0, "CUSTOM.MIN_FOREIGN_REFS", `外文参考文献不足校规要求：至少 ${minForeign} 篇，当前 ${foreignCount} 篇`, ""));
   }
 }
 
@@ -600,8 +636,11 @@ export function auditPaperText(
     gbtVersion = "2015",
     paperType = "doctrinal",
     allowPending = false,
+    rulesConfig = {},
   } = {},
 ) {
+  const effectiveCiteStyle = rulesConfig.citeStyle || citeStyle;
+  const effectiveGbtVersion = String(rulesConfig.gbtVersion || gbtVersion);
   const lines = String(text || "").split(/\r?\n/);
   const fails = [];
   const warns = [];
@@ -621,7 +660,7 @@ export function auditPaperText(
 
   if (scope === "abstract") {
     if (sec.hasExplicitAbstract) {
-      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns);
+      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns, rulesConfig);
     } else {
       const paras = [];
       let cur = null;
@@ -638,14 +677,14 @@ export function auditPaperText(
         else cur.lines.push(s);
       }
       if (cur) paras.push([cur.lineNo, joinSoftLines(cur.lines)]);
-      checkAbstract(paras, sec.keywords, paperType, fails, warns);
+      checkAbstract(paras, sec.keywords, paperType, fails, warns, rulesConfig);
     }
   } else {
     if (scope === "body" || scope === "all") {
-      checkBody(sec.body, fails, warns);
+      checkBody(sec.body, fails, warns, rulesConfig);
     }
     if (scope === "all") {
-      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns);
+      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns, rulesConfig);
       checkFootnoteLinkage(lines, fails, { requireRefs: true });
     }
     if (scope === "citations" || scope === "all") {
@@ -653,10 +692,10 @@ export function auditPaperText(
         checkFootnoteLinkage(lines, fails, { requireRefs: false });
       }
       if (citeMode === "dual" || citeMode === "clic") {
-        checkClic(sec.footnotes, citeStyle, fails, warns);
+        checkClic(sec.footnotes, effectiveCiteStyle, fails, warns);
       }
       if (citeMode === "dual" || citeMode === "gbt7714") {
-        checkGbt7714(sec.references, gbtVersion, fails, warns);
+        checkGbt7714(sec.references, effectiveGbtVersion, fails, warns, rulesConfig);
       }
     }
   }
@@ -668,8 +707,8 @@ export function auditPaperText(
     status,
     scope,
     citeMode,
-    citeStyle,
-    gbtVersion,
+    citeStyle: effectiveCiteStyle,
+    gbtVersion: effectiveGbtVersion,
     paperType,
     hardFailCount: fails.length,
     warningCount: warns.length,
@@ -698,7 +737,10 @@ function main() {
       ? fs.readFileSync(0)
       : fs.readFileSync(path.resolve(opts.target));
   const text = decodeBufferSmart(rawBuf);
-  const res = auditPaperText(text, opts);
+  const rulesConfig = opts.rulesConfigPath
+    ? JSON.parse(decodeBufferSmart(fs.readFileSync(path.resolve(opts.rulesConfigPath))))
+    : {};
+  const res = auditPaperText(text, { ...opts, rulesConfig });
   if (opts.asJson) {
     console.log(JSON.stringify(res, null, 2));
   } else {

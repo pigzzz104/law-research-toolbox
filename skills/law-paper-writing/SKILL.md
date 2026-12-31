@@ -15,7 +15,16 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 2. Zotero 三态门禁：拟执行本地文献归档时，优先调用 `node skills/cnki-search/scripts/cnki.mjs ensure-zotero` 或 `node skills/pkulaw-search/scripts/pkulaw.mjs ensure-zotero` 启动桌面端并确认本地读取就绪；写入前再经 MCP 调用 `zotero_write_capabilities` 检查本地写入授权，仅在本地写入明确就绪时入库，缺失授权时提示用户执行 `zotero_authorize_local_writes` 或升级至 Zotero 10+，不得未经授权切换至云端 `hybrid` 写入；未安装或不可写时自动导出无 DOI 的 `.ris`、`.bib` 与 Markdown 清单。若此前在桌面端关闭期间触发过 60 秒失败缓存，待缓存过期后再复核或重连 MCP。
 3. 知网检索门禁：调用 `cnki.mjs` 执行期刊/硕博检索、CLSCI 2024–2026 名录过滤、详情抽取与 PDF/CAJ 验真下载；同一知网站点任务必须串行执行，严禁多子任务并发共用同一浏览器空间。
 4. 北大法宝与元典回退门禁：优先调用 `pkulaw.mjs` 采集现行或基准日法条、司法解释与裁判文书全文；遇限流、登录受阻或无浏览器环境时切换至 `yuandian.mjs` 执行检索与详情补采，逐案记录实际来源库、文书标识与核验方式，并遵守跨库去重和外发脱敏红线。
-5. 去 AI 与成稿交付门禁：正文、摘要、引注或全文初稿交付前，必须运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md>`，自动返工最多两轮；硬失败项归零且证据台账无越级引用后，再调用 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --out <paper.docx> --preset journal|thesis` 生成带 Word 真实页下注、三线表与法学排版的 `.docx` 成稿。
+5. 去 AI 与成稿交付门禁：正文、摘要、引注或全文初稿交付前，必须运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md>`，如用户提供了学校或期刊细则则附带 `--rules-config <rules.json>`，自动返工最多两轮；硬失败项归零且证据台账无越级引用后，调用 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --out <paper.docx> --preset journal|thesis` 独立导出，或通过 `--template <school.docx> --template-map <map.json> --style-config <style.json>` 直接注入学校 Word 模板并生成真实页下注、三线表与法学排版成稿。
+
+## 高校模板与院系规范自适应流程
+
+当用户提供所在高校的学位论文 Word 模板、格式规范文件或院系专门注释体例时，按以下四步自动适配，避免把默认期刊规则硬套到学位论文：
+
+1. **分级解析校规与院系细则**：先通读学校总规定与法学院等院系细则；二者冲突时以院系专门注释体例优先。将摘要字数上下限、是否允许“本文”、关键词数量、期刊引注是否加“载”、最低文献总数与外文篇数等要求写入本次任务的 `rules-config.json`，将页边距、字体字号、标题对齐、长引文字体及脚注编号方式写入 `style-config.json`。
+2. **只读探测学校 Word 模板**：运行 `node skills/law-paper-writing/scripts/export-docx.mjs --inspect-template <school.docx>`，提取模板内真实的样式 ID、分节与页边距信息以及段落索引，生成本次任务的 `template-map.json`，明确封面/摘要/关键词更新位、正文注入区间及模板说明段清理区间。
+3. **带校规配置写作与门禁校验**：按校规和院系注释体例撰写全文，并运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md> --rules-config rules-config.json` 验收通过。
+4. **套模直出与目录刷新提示**：运行 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --template <school.docx> --template-map template-map.json --style-config style-config.json --out <final.docx>`，自动保留模板封面、校徽图片、独创性声明、分节页码与目录域，并自动补齐真实 `word/footnotes.xml` 与 `updateFields` 标记；导出后提示用户在 Word 中打开并右键目录选择“更新域”刷新页码。
 
 ## 10-Agent 协同分工与交接契约
 
