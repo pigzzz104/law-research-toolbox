@@ -22,6 +22,12 @@ import {
   runEgoScript,
 } from "./ego-runtime.mjs";
 
+const CLSCI_CATALOG_META = {
+  version: "2024-2026（以中国法学会及各高校当年正式公告为准）",
+  chineseCount: 27,
+  englishCount: 2,
+};
+
 const CLSCI_JOURNALS = [
   "中国社会科学",
   "中国法学",
@@ -29,23 +35,30 @@ const CLSCI_JOURNALS = [
   "中外法学",
   "法学家",
   "法商研究",
-  "现代法学",
+  "法学",
   "法律科学",
   "法律科学(西北政法大学学报)",
+  "法学评论",
   "政法论坛",
   "法制与社会发展",
-  "政治与法律",
-  "环球法律评论",
+  "现代法学",
   "比较法研究",
-  "法学评论",
-  "行政法学研究",
-  "中国刑事法杂志",
-  "法学",
-  "华东政法大学学报",
+  "环球法律评论",
+  "清华法学",
+  "政治与法律",
   "当代法学",
-  "政法论丛",
-  "法律适用",
+  "法学论坛",
+  "法学杂志",
+  "华东政法大学学报",
+  "东方法学",
+  "中国刑事法杂志",
+  "行政法学研究",
+  "中国法律评论",
+  "民主与法制",
   "国家检察官学院学报",
+  "法律适用",
+  "China Legal Science",
+  "Frontiers of Law in China",
 ];
 
 const USAGE = `中国知网 (CNKI) 浏览器自动化检索工具 (cnki.mjs)
@@ -87,7 +100,7 @@ search 选项:
   --journal <name>       按刊名（文献来源 LY）精确限定，如 "法学研究"
   --author <name>        按作者（AU）限定
   --source <list>        核心来源筛选（逗号分隔，仅 journal 有效）：CSSCI,HX(北大核心),AMI,SCI,EI,CSCD,WJCI
-  --clsci                仅保留/优先筛选 22 种 CLSCI 法学核心期刊（自动勾选 CSSCI 并标记 isClsci）
+  --clsci                仅保留当前页命中的 CLSCI 法学核心期刊（与 --source 独立生效，不隐式强制勾选 CSSCI）
   --year-from <YYYY>     起始年份，如 2021
   --year-to <YYYY>       截止年份，如 2026
   --sort <mode>          排序：relevance(相关度) | date-desc(发表时间) | cite-desc(被引) | download-desc(下载)
@@ -104,12 +117,16 @@ detail / download 选项:
 
 cite 选项（纯本地处理，无需浏览器）:
   --in <json>            detail 或 search 命令生成的 JSON 文件路径
-  --ris <path.ris>       导出标准 RIS 文件（Zotero / EndNote / NoteExpress 通用）
-  --bib <path.bib>       导出标准 BibTeX 文件
-  --md <path.md>         导出 Markdown 引文与核验清单（GB/T 7714 去 DOI + 法学脚注）
+  --ris <path.ris>       导出标准 RIS 文件（仅导出通过完整性校验条目）
+  --bib <path.bib>       导出标准 BibTeX 文件（仅导出通过完整性校验条目）
+  --md <path.md>         导出 Markdown 引文与核验清单（分节输出完整引文与待核记录）
+  --gbt-version <ver>    GB/T 7714 版本标签：2015(默认) | 2025
+  --law-style <style>    法学脚注体例：clsci(法学引注手册默认) | faxuejia(刊名前加“载”)
 
 journal 选项:
   --name <刊名>          目标期刊名称，如 "法学研究"、"中国法学"
+  --issn <ISSN>          可选，按 ISSN 精确锁定目标期刊
+  --cn <CN号>            可选，按 CN 刊号精确锁定目标期刊
   --limit <N>            返回最新一期目录篇数上限（默认 15）
 `;
 
@@ -143,55 +160,93 @@ function parseIssueMeta(topTip, dateStr) {
 
 function formatAuthorsForGbt(authors) {
   const list = normalizeAuthors(authors);
-  if (list.length === 0) return "佚名";
+  if (list.length === 0) return "[缺作者待核]";
   if (list.length <= 3) return list.join(", ");
   return list.slice(0, 3).join(", ") + ", 等";
 }
 
 function formatAuthorsForLaw(authors) {
   const list = normalizeAuthors(authors);
-  if (list.length === 0) return "佚名";
+  if (list.length === 0) return "[缺作者待核]";
   if (list.length <= 3) return list.join("、");
   return list.slice(0, 3).join("、") + "等";
 }
 
-function buildCitationsForItem(item, index = 1) {
+function detectDocumentCategory(item) {
+  const url = String(item.url || item.href || "");
+  const dbParam = (url.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i)?.[1] || item.dbCode || "").toUpperCase();
+  const typeHint = [item.dbType, item.docType, item.degreeType, item.degree, item.topTip].filter(Boolean).join(" ");
+
+  if (/CDFD/i.test(dbParam) || /博士/.test(typeHint)) {
+    return { isThesis: true, docCategory: "doctor", degreeLabel: "博士学位论文", bibType: "phdthesis" };
+  }
+  if (/CMFD/i.test(dbParam) || /硕士/.test(typeHint)) {
+    return { isThesis: true, docCategory: "master", degreeLabel: "硕士学位论文", bibType: "mastersthesis" };
+  }
+  if (/学位论文/.test(typeHint) || item.degreeUnit || (item.school && !item.journal)) {
+    return { isThesis: true, docCategory: "thesis_unknown", degreeLabel: "[学位类型待核]学位论文", bibType: "misc" };
+  }
+  if (/CJFD|CJFQ|CJFN/i.test(dbParam) || /期刊/.test(typeHint) || item.journal || parseIssueMeta(item.topTip, item.date || item.year).issue) {
+    return { isThesis: false, docCategory: "journal", degreeLabel: "", bibType: "article" };
+  }
+  return { isThesis: false, docCategory: "unknown", degreeLabel: "", bibType: "article" };
+}
+
+function extractCnkiStableId(item) {
+  const rawUrl = String(item.url || item.href || item.requestedUrl || "");
+  const fnMatch = rawUrl.match(/[?&](?:filename|FileName)=([^&]+)/i);
+  const dbMatch = rawUrl.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i);
+  if (!fnMatch) return "";
+  return `${(dbMatch?.[1] || item.dbCode || "").toUpperCase()}:${fnMatch[1].toUpperCase()}`;
+}
+
+export function analyzeAndBuildItem(item, index = 1, { gbtVersion = "2015", lawStyle = "clsci" } = {}) {
   const title = stripDoi(item.title || "");
   const authors = normalizeAuthors(item.authors || item.author);
-  const meta = parseIssueMeta(item.topTip, item.date || item.year);
-  const journal = item.journal || item.source || meta.journal || "";
-  const year = item.year || meta.year || "";
+  const meta = parseIssueMeta(item.topTip, item.date || item.year || item.degreeYear);
+  const cat = detectDocumentCategory(item);
+  const isThesis = cat.isThesis;
+  const journal = isThesis ? "" : (item.journal || item.source || meta.journal || "");
+  const school = isThesis ? (item.degreeUnit || item.school || item.source || meta.journal || item.orgs?.[0] || "") : "";
+  const year = String(item.year || item.degreeYear || meta.year || "").match(/\d{4}/)?.[0] || "";
   const volume = item.volume || meta.volume || "";
   const issue = item.issue || meta.issue || "";
   const pages = item.pages || meta.pages || "";
-  const isThesis = /硕士|博士|学位论文/.test((item.dbType || "") + " " + (item.docType || ""));
+
+  const missingFields = [];
+  if (!title) missingFields.push("title");
+  if (authors.length === 0) missingFields.push("authors");
+  if (isThesis ? !school : !journal) missingFields.push(isThesis ? "school" : "journal");
+  if (!year) missingFields.push("year");
+  if (cat.docCategory === "thesis_unknown") missingFields.push("degreeType");
+  if (item.identityMismatch) missingFields.push("identityMismatch");
+  const completeness = {
+    ok: missingFields.length === 0,
+    missingFields,
+  };
 
   let gbt = "";
   let lawFootnote = "";
-  const degree = isThesis
-    ? (/博士/.test((item.dbType || "") + " " + (item.docType || "")) ? "博士学位论文" : "硕士学位论文")
-    : "";
-  const school = isThesis ? (journal || (item.orgs?.[0] || "")) : "";
   if (isThesis) {
-    gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title}[D]. ${school}, ${year}.`;
-    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title}》，${school}${year}年${degree}。`;
+    gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title || "[缺题名]"}[D]. ${school || "[缺学位授予单位]"}, ${year || "[缺年份]"}.`;
+    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title || "[缺题名]"}》，${school || "[缺学位授予单位]"}${year || "[缺年份]"}年${cat.degreeLabel}，第[待核引文页]页。`;
   } else {
     const volIssue = volume && issue ? `${volume}(${issue})` : issue ? `(${issue})` : volume;
     const pagePart = pages ? `: ${pages}` : "";
-    gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title}[J]. ${journal}, ${year}${volIssue ? ", " + volIssue : ""}${pagePart}.`;
-    const firstPage = pages ? pages.split(/[-–—]/)[0] : "";
-    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title}》，《${journal}》${year}年${issue ? "第" + issue + "期" : ""}${firstPage ? "，第" + firstPage + "页" : ""}。`;
+    gbt = `[${index}] ${formatAuthorsForGbt(authors)}. ${title || "[缺题名]"}[J]. ${journal || "[缺刊名]"}, ${year || "[缺年份]"}${volIssue ? ", " + volIssue : ""}${pagePart}.`;
+    const journalPrefix = lawStyle === "faxuejia" ? "载《" : "《";
+    lawFootnote = `${formatAuthorsForLaw(authors)}：《${title || "[缺题名]"}》，${journalPrefix}${journal || "[缺刊名]"}》${year || "[缺年份]"}年${issue ? "第" + issue + "期" : ""}，第[待核引文页]页。`;
   }
 
-  const yearNum = year && /^\d{4}/.test(String(year)) ? Number(String(year).slice(0, 4)) : null;
+  const yearNum = year && /^\d{4}$/.test(year) ? Number(year) : null;
   const cslJson = Object.fromEntries(
     Object.entries({
       type: isThesis ? "thesis" : "article-journal",
-      title,
+      title: title || undefined,
       author: authors.length > 0 ? authors.map((a) => ({ literal: a })) : undefined,
       "container-title": isThesis ? undefined : (journal || undefined),
       publisher: isThesis ? (school || undefined) : undefined,
-      genre: isThesis ? degree : undefined,
+      genre: isThesis ? cat.degreeLabel : undefined,
       issued: yearNum ? { "date-parts": [[yearNum]] } : undefined,
       volume: volume || undefined,
       issue: issue || undefined,
@@ -202,24 +257,33 @@ function buildCitationsForItem(item, index = 1) {
     }).filter(([, v]) => v !== undefined && v !== null && v !== ""),
   );
 
-  const rawUrl = item.url || item.href || "";
-  const fnMatch = rawUrl.match(/[?&](?:filename|FileName)=([^&]+)/i);
-  const dbMatch = rawUrl.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i);
-  const stableId = fnMatch ? `${(dbMatch?.[1] || "").toUpperCase()}:${fnMatch[1].toUpperCase()}` : "";
+  const stableId = extractCnkiStableId(item);
   const dedupeKey = stableId
     ? `cnki|${stableId}`
     : [
         "cnki",
         title.replace(/\s+/g, ""),
-        authors[0] || "",
-        year || "",
+        authors.join(","),
+        year,
         (isThesis ? school : journal).replace(/\s+/g, ""),
+        volume,
+        issue,
+        pages,
       ].join("|");
 
   return {
+    docCategory: cat.docCategory,
+    bibType: cat.bibType,
+    degreeLabel: isThesis ? cat.degreeLabel : undefined,
+    gbtVersion,
+    lawStyle,
     citationGbt: stripDoi(gbt),
     citationLaw: stripDoi(lawFootnote),
-    parsedMeta: { journal, year, volume, issue, pages },
+    pageRange: pages || null,
+    citationLocationVerified: false,
+    completeness,
+    parsedMeta: { journal: isThesis ? "" : journal, school: isThesis ? school : "", year, volume, issue, pages },
+    stableId: stableId || null,
     dedupeKey,
     dedupeQuery: title || stableId,
     cslJson,
@@ -240,16 +304,23 @@ function buildCitationsForItem(item, index = 1) {
   };
 }
 
+function buildCitationsForItem(item, index = 1, styleOpts = {}) {
+  return analyzeAndBuildItem(item, index, styleOpts);
+}
+
 function buildRis(items) {
   const blocks = items.map((it) => {
-    const { parsedMeta } = buildCitationsForItem(it);
+    const built = analyzeAndBuildItem(it);
+    const { parsedMeta } = built;
     const authors = normalizeAuthors(it.authors || it.author);
-    const isThesis = /硕士|博士|学位论文/.test((it.dbType || "") + " " + (it.docType || ""));
+    const isThesis = built.docCategory === "doctor" || built.docCategory === "master" || built.docCategory === "thesis_unknown";
     const lines = [];
     lines.push(`TY  - ${isThesis ? "THES" : "JOUR"}`);
     if (it.title) lines.push(`TI  - ${stripDoi(it.title)}`);
     for (const a of authors) lines.push(`AU  - ${a}`);
-    if (parsedMeta.journal) lines.push(`${isThesis ? "PB" : "JO"}  - ${parsedMeta.journal}`);
+    if (isThesis && parsedMeta.school) lines.push(`PB  - ${parsedMeta.school}`);
+    if (!isThesis && parsedMeta.journal) lines.push(`JO  - ${parsedMeta.journal}`);
+    if (isThesis && built.degreeLabel) lines.push(`M3  - ${built.degreeLabel}`);
     if (parsedMeta.year) lines.push(`PY  - ${parsedMeta.year}`);
     if (parsedMeta.volume) lines.push(`VL  - ${parsedMeta.volume}`);
     if (parsedMeta.issue) lines.push(`IS  - ${parsedMeta.issue}`);
@@ -273,20 +344,21 @@ function buildBibtex(items) {
   return (
     items
       .map((it, idx) => {
-        const { parsedMeta } = buildCitationsForItem(it, idx + 1);
+        const built = analyzeAndBuildItem(it, idx + 1);
+        const { parsedMeta } = built;
         const authors = normalizeAuthors(it.authors || it.author);
-        const isThesis = /硕士|博士|学位论文/.test((it.dbType || "") + " " + (it.docType || ""));
+        const isThesis = built.docCategory === "doctor" || built.docCategory === "master" || built.docCategory === "thesis_unknown";
         const key = `cnki_${parsedMeta.year || "nd"}_${idx + 1}`;
         const fields = [
           `  title = {${stripDoi(it.title || "")}}`,
           `  author = {${authors.join(" and ")}}`,
-          isThesis ? `  school = {${parsedMeta.journal}}` : `  journal = {${parsedMeta.journal}}`,
+          isThesis ? `  school = {${parsedMeta.school}}` : `  journal = {${parsedMeta.journal}}`,
           parsedMeta.year ? `  year = {${parsedMeta.year}}` : null,
           parsedMeta.volume ? `  volume = {${parsedMeta.volume}}` : null,
           parsedMeta.issue ? `  number = {${parsedMeta.issue}}` : null,
           parsedMeta.pages ? `  pages = {${parsedMeta.pages}}` : null,
         ].filter(Boolean);
-        return `@${isThesis ? "phdthesis" : "article"}{${key},\n${fields.join(",\n")}\n}`;
+        return `@${built.bibType}{${key},\n${fields.join(",\n")}\n}`;
       })
       .join("\n\n") + "\n"
   );
@@ -349,8 +421,12 @@ function normalizeFieldCode(f) {
     "文献来源": "LY", "期刊": "LY", "刊名": "LY", "LY": "LY",
     "分类号": "CLC", "CLC": "CLC",
   };
-  const s = String(f || "SU").trim();
-  return map[s.toUpperCase()] || map[s] || "SU";
+  const s = String(f ?? "SU").trim();
+  const resolved = map[s.toUpperCase()] || map[s];
+  if (!resolved) {
+    throw new Error(`不支持的 CNKI 检索字段: "${s}"（支持 SU|TKA|TI|KY|FT|AU|FI|AF|FU|AB|LY|CLC 或对应中文名）`);
+  }
+  return resolved;
 }
 
 function normalizeSourceKeys(raw) {
@@ -364,14 +440,16 @@ function normalizeSourceKeys(raw) {
     CSCD: "CSD", CSD: "CSD",
     WJCI: "LYBSM", LYBSM: "LYBSM",
   };
-  return [
-    ...new Set(
-      String(raw)
-        .split(/[,，\s]+/)
-        .map((s) => map[s.trim().toUpperCase()] || map[s.trim()])
-        .filter(Boolean),
-    ),
-  ];
+  const tokens = String(raw).split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const tok of tokens) {
+    const mapped = map[tok.toUpperCase()] || map[tok];
+    if (!mapped) {
+      throw new Error(`不支持的 CNKI 核心来源代码: "${tok}"（支持 CSSCI|HX|AMI|SCI|EI|CSCD|WJCI）`);
+    }
+    if (!out.includes(mapped)) out.push(mapped);
+  }
+  return out;
 }
 
 async function main() {
@@ -416,63 +494,163 @@ async function main() {
 
   if (cmd === "cite") {
     if (!opts.in) throw new Error("cite 命令需要传入 --in <detail_or_search.json>");
+    const allowPartialCite = parseBool(opts["allow-partial"], false);
+    const gbtVersion = String(opts["gbt-version"] || "2015").trim();
+    if (!["2015", "2025"].includes(gbtVersion)) {
+      throw new Error(`不支持的 --gbt-version: ${gbtVersion}（支持 2015 | 2025）`);
+    }
+    const lawStyle = String(opts["law-style"] || "clsci").trim().toLowerCase();
+    if (!["clsci", "faxuejia"].includes(lawStyle)) {
+      throw new Error(`不支持的 --law-style: ${lawStyle}（支持 clsci | faxuejia）`);
+    }
+
     const raw = JSON.parse(readTextFileSmart(opts.in));
+    const upstreamReasons = [];
+    if (!Array.isArray(raw) && raw && typeof raw === "object") {
+      if (raw.ok === false) upstreamReasons.push("upstream_ok_false");
+      if (raw.incomplete || raw.upstreamIncomplete) upstreamReasons.push("upstream_incomplete");
+      if (raw.stoppedForAuth) upstreamReasons.push("upstream_stopped_for_auth");
+      if (Array.isArray(raw.failedFilters) && raw.failedFilters.length > 0) upstreamReasons.push("upstream_failed_filters");
+      if (Array.isArray(raw.errors) && raw.errors.length > 0) upstreamReasons.push(`upstream_errors_${raw.errors.length}`);
+    }
+    const upstreamIncomplete = upstreamReasons.length > 0;
+    if (upstreamIncomplete && !allowPartialCite) {
+      const blockedObj = {
+        ok: false,
+        upstreamIncomplete: true,
+        upstreamReasons,
+        actionRequired: "UPSTREAM_INCOMPLETE",
+        error: "上游检索或详情抓取未完整成功，cite 默认拒绝导出以防缺失数据冒充完整书目。如确需导出已取得的部分记录，请传入 --allow-partial。",
+      };
+      console.log(JSON.stringify(blockedObj, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+
     const srcItems = Array.isArray(raw) ? raw : raw.items || raw.rows || [];
-    const seen = new Set();
+    const seenKeys = new Set();
+    const titleGroups = new Map();
     const deduped = [];
+    const possibleDuplicates = [];
+    let droppedMissingTitle = 0;
+
     for (const it of srcItems) {
-      const key = (it.title || "").replace(/\s+/g, "") + "|" + (it.date || it.year || "");
-      if (!it.title || seen.has(key)) continue;
-      seen.add(key);
+      const titleClean = stripDoi(it.title || "").replace(/\s+/g, "");
+      if (!titleClean) {
+        droppedMissingTitle += 1;
+        continue;
+      }
+      const probe = analyzeAndBuildItem(it, 1, { gbtVersion, lawStyle });
+      const key = probe.dedupeKey;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      if (titleGroups.has(titleClean)) {
+        const prev = titleGroups.get(titleClean);
+        const sameAuthors = prev.authors.join(",") === normalizeAuthors(it.authors || it.author).join(",");
+        const hasMissingMeta = !probe.parsedMeta.year || !(probe.parsedMeta.journal || probe.parsedMeta.school) || normalizeAuthors(it.authors || it.author).length === 0;
+        if (sameAuthors || hasMissingMeta) {
+          possibleDuplicates.push({
+            title: stripDoi(it.title),
+            existingKey: prev.dedupeKey,
+            candidateKey: key,
+            reason: hasMissingMeta ? "同题且存在缺失年份/刊名/作者字段，未自动合并，请人工核对" : "同题同作者不同标识或不同版本，请人工核对",
+          });
+        }
+      } else {
+        titleGroups.set(titleClean, { dedupeKey: key, authors: normalizeAuthors(it.authors || it.author) });
+      }
       deduped.push(it);
     }
-    const enriched = deduped.map((it, idx) => ({
-      index: idx + 1,
-      title: stripDoi(it.title),
-      authors: normalizeAuthors(it.authors || it.author),
-      ...buildCitationsForItem(it, idx + 1),
-    }));
+
+    const completeSrc = [];
+    const completeCitations = [];
+    const incompleteItems = [];
+    for (const it of deduped) {
+      const idx = completeCitations.length + 1;
+      const built = analyzeAndBuildItem(it, idx, { gbtVersion, lawStyle });
+      const record = {
+        index: built.completeness.ok ? idx : null,
+        title: stripDoi(it.title),
+        authors: normalizeAuthors(it.authors || it.author),
+        ...built,
+      };
+      if (built.completeness.ok) {
+        completeSrc.push(it);
+        completeCitations.push(record);
+      } else {
+        incompleteItems.push(record);
+      }
+    }
 
     const written = {};
     if (opts.ris) {
       const p = path.resolve(opts.ris);
       fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, buildRis(deduped), "utf8");
+      fs.writeFileSync(p, buildRis(completeSrc), "utf8");
       written.ris = p;
     }
     if (opts.bib) {
       const p = path.resolve(opts.bib);
       fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, buildBibtex(deduped), "utf8");
+      fs.writeFileSync(p, buildBibtex(completeSrc), "utf8");
       written.bib = p;
     }
     if (opts.md) {
       const p = path.resolve(opts.md);
       fs.mkdirSync(path.dirname(p), { recursive: true });
+      const styleLabel = lawStyle === "faxuejia" ? "法学脚注（《法学家》体例）" : "中国法学会法学引注规范（脚注格式）";
       const mdLines = [
         "# 参考文献引文与核验清单",
         "",
-        `- 文献总数：${enriched.length} 篇（已自动去重并清除 DOI 字段）`,
+        `- 完整可引用文献：${completeCitations.length} 篇，待补全核验记录：${incompleteItems.length} 篇，疑似重复待核：${possibleDuplicates.length} 组`,
+        `- 引注定位提示：法学脚注中的具体引文页码均标记为 \`[待核引文页]\`，请对照原文核实后再填写`,
         "",
-        "## 一、GB/T 7714-2015 格式（已去 DOI）",
+        `## 一、GB/T 7714-${gbtVersion} 格式（已去 DOI）`,
         "",
-        ...enriched.map((e) => e.citationGbt),
+        ...completeCitations.map((e) => e.citationGbt),
         "",
-        "## 二、中国法学会法学引注规范（脚注格式）",
+        `## 二、${styleLabel}`,
         "",
-        ...enriched.map((e) => `${e.index}. ${e.citationLaw}`),
+        ...completeCitations.map((e) => `${e.index}. ${e.citationLaw}`),
         "",
       ];
+      if (incompleteItems.length > 0) {
+        mdLines.push("## 三、缺字段待核记录（未导出至 RIS/BibTeX）", "");
+        for (const inc of incompleteItems) {
+          mdLines.push(`- 《${inc.title || "无题名"}》 | 缺失字段：${inc.completeness.missingFields.join(", ")} | URL：${inc.cslJson?.URL || "无"}`);
+        }
+        mdLines.push("");
+      }
       fs.writeFileSync(p, mdLines.join("\n"), "utf8");
       written.md = p;
     }
-    const outObj = { ok: true, count: enriched.length, written, citations: enriched };
+
+    const ok = !upstreamIncomplete && incompleteItems.length === 0 && droppedMissingTitle === 0;
+    const outObj = {
+      ok,
+      upstreamIncomplete,
+      upstreamReasons: upstreamReasons.length > 0 ? upstreamReasons : undefined,
+      gbtVersion,
+      lawStyle,
+      count: completeCitations.length,
+      completeCount: completeCitations.length,
+      incompleteCount: incompleteItems.length,
+      droppedMissingTitle,
+      possibleDuplicatesCount: possibleDuplicates.length,
+      written,
+      citations: completeCitations,
+      completeCitations,
+      incompleteItems,
+      possibleDuplicates: possibleDuplicates.length > 0 ? possibleDuplicates : undefined,
+    };
     if (opts.out) {
       const p = path.resolve(opts.out);
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, JSON.stringify(outObj, null, 2), "utf8");
     }
     console.log(JSON.stringify(outObj, null, 2));
+    if (!ok) process.exitCode = 1;
     return;
   }
 
@@ -590,13 +768,25 @@ async function main() {
     if (result?.ok) clearSiteCooldown("cnki", { scope: "captcha" });
   } else if (cmd === "search") {
     const docType = (opts.type || "journal").toLowerCase();
+    if (!["journal", "thesis", "doctor", "master", "all"].includes(docType)) {
+      throw new Error(`不支持的 --type 文献库: "${docType}"（支持 journal|thesis|doctor|master|all）`);
+    }
     const clsciOnly = parseBool(opts.clsci, false);
     const sourceKeys = normalizeSourceKeys(opts.source);
-    if (clsciOnly && !sourceKeys.includes("CSI")) sourceKeys.push("CSI");
+    if (sourceKeys.length > 0 && docType !== "journal") {
+      throw new Error(`核心来源筛选 --source 仅在 --type journal 时有效，当前为 --type ${docType}`);
+    }
+    const op2 = String(opts.op2 || "AND").trim().toUpperCase();
+    if (!["AND", "OR", "NOT"].includes(op2)) {
+      throw new Error(`不支持的 --op2 逻辑关系: "${op2}"（支持 AND|OR|NOT）`);
+    }
+    if (opts.sort && !["relevance", "date-desc", "cite-desc", "download-desc"].includes(opts.sort)) {
+      throw new Error(`不支持的 --sort 排序模式: "${opts.sort}"（支持 relevance|date-desc|cite-desc|download-desc）`);
+    }
 
     const conditions = [];
     if (opts.q) conditions.push({ field: normalizeFieldCode(opts.field || "SU"), value: opts.q, op: "AND" });
-    if (opts.q2) conditions.push({ field: normalizeFieldCode(opts.field2 || "SU"), value: opts.q2, op: (opts.op2 || "AND").toUpperCase() });
+    if (opts.q2) conditions.push({ field: normalizeFieldCode(opts.field2 || "SU"), value: opts.q2, op: op2 });
     if (opts.journal) conditions.push({ field: "LY", value: opts.journal, op: "AND" });
     if (opts.author) conditions.push({ field: "AU", value: opts.author, op: "AND" });
     if (conditions.length === 0) throw new Error("search 命令至少需要 --q、--journal 或 --author 之一");
@@ -618,25 +808,46 @@ async function main() {
           await task.handOff();
           emitResult({ ok: false, spaceId: task.spaceId, captchaRequired: true, actionRequired: "USER_SOLVE_CAPTCHA", message: "触发人机验证，请手动完成后继续。" });
         } else {
-          // 1. 切换文献库分类 Tab（学术期刊 / 学位论文 / 博士 / 硕士 / 总库）
+          const failedFilters = [];
           const tabMap = { journal: "学术期刊", thesis: "学位论文", doctor: "博士", master: "硕士", all: "总库" };
           const targetTab = tabMap[PAYLOAD.docType] || "学术期刊";
+          let tabCheck = { requested: targetTab, ok: true };
           if (targetTab !== "总库") {
-            await page.evaluate((tabName) => {
+            const tabRes = await page.evaluate((tabName) => {
               const a = [...document.querySelectorAll('a[name="classify"]')].find(el => el.innerText.trim() === tabName);
-              a?.click();
+              if (!a) return { clicked: false };
+              a.click();
+              return { clicked: true };
             }, targetTab);
             await page.waitForTimeout(1800);
+            const activeTab = await page.evaluate(() => {
+              const cur = document.querySelector('a[name="classify"].cur, a[name="classify"].active, li.active a[name="classify"], li.cur a[name="classify"]');
+              return cur?.innerText?.trim() || null;
+            });
+            tabCheck = { requested: targetTab, clicked: tabRes.clicked, activeTab, ok: Boolean(tabRes.clicked && (!activeTab || activeTab === targetTab)) };
+            if (!tabCheck.ok) failedFilters.push({ stage: "docType", ...tabCheck });
           }
 
-          // 2. 填充检索条件行（最多支持 3 行）
           const condLogs = await page.evaluate(async (conds) => {
             const logs = [];
-            const rows = [...document.querySelectorAll('.grade-search-content dd')].filter(dd => dd.querySelector('input[type="text"]'));
-            for (let i = 0; i < Math.min(conds.length, rows.length); i++) {
-              const dd = rows[i];
+            let rows = [...document.querySelectorAll('.grade-search-content dd')].filter(dd => dd.querySelector('input[type="text"]'));
+            let addAttempts = 0;
+            while (rows.length < conds.length && addAttempts < 5) {
+              const addBtn = document.querySelector('.grade-search-content a.add-group, .grade-search-content .icon-add, .grade-search-content a[title*="添加"]');
+              if (!addBtn) break;
+              addBtn.click();
+              await new Promise(r => setTimeout(r, 300));
+              rows = [...document.querySelectorAll('.grade-search-content dd')].filter(dd => dd.querySelector('input[type="text"]'));
+              addAttempts += 1;
+            }
+            for (let i = 0; i < conds.length; i++) {
               const c = conds[i];
-              // 设置逻辑关系（第 2 行起）
+              const dd = rows[i];
+              if (!dd) {
+                logs.push({ row: i + 1, field: c.field, value: c.value, op: c.op, ok: false, reason: "页面条件行不足，未能填入第 " + (i + 1) + " 条条件" });
+                continue;
+              }
+              let opSelected = i === 0;
               if (i > 0 && c.op) {
                 const logicItems = [...dd.querySelectorAll('.logical .sort-list li, .logical li')];
                 const logicMatch = logicItems.find(li => li.innerText.trim().toUpperCase() === c.op || li.querySelector('a')?.getAttribute('value')?.toUpperCase() === c.op);
@@ -645,9 +856,9 @@ async function main() {
                   await new Promise(r => setTimeout(r, 150));
                   (logicMatch.querySelector('a') || logicMatch).click();
                   await new Promise(r => setTimeout(r, 150));
+                  opSelected = true;
                 }
               }
-              // 设置字段类型（SU/TKA/TI/KY/AU/LY 等）
               const fieldItems = [...dd.querySelectorAll('.reopt .sort-list li')];
               const fieldMatch = fieldItems.find(li => li.getAttribute('data-val') === c.field);
               if (fieldMatch) {
@@ -661,15 +872,18 @@ async function main() {
                 inp.value = c.value;
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                 inp.dispatchEvent(new Event('change', { bubbles: true }));
-                logs.push({ row: i + 1, field: c.field, value: c.value, op: c.op, fieldSelected: !!fieldMatch });
               }
+              const ok = Boolean(inp && inp.value === c.value && fieldMatch && opSelected);
+              logs.push({ row: i + 1, field: c.field, value: c.value, op: c.op, fieldSelected: !!fieldMatch, opSelected, inputSet: inp?.value === c.value, ok });
             }
             return logs;
           }, PAYLOAD.conditions);
+          for (const cl of condLogs) {
+            if (!cl.ok) failedFilters.push({ stage: "condition", ...cl });
+          }
 
-          // 3. 设置时间范围（学术期刊使用 起始年/结束年 框，总库/学位论文使用 #datebox0/#datebox1）
           if (PAYLOAD.yearFrom || PAYLOAD.yearTo) {
-            await page.evaluate(({ y1, y2 }) => {
+            const yearRes = await page.evaluate(({ y1, y2 }) => {
               const startYearInp = document.querySelector('input[placeholder="起始年"]');
               const endYearInp = document.querySelector('input[placeholder="结束年"]');
               if (startYearInp || endYearInp) {
@@ -683,24 +897,27 @@ async function main() {
                   endYearInp.dispatchEvent(new Event('input', { bubbles: true }));
                   endYearInp.dispatchEvent(new Event('change', { bubbles: true }));
                 }
-              } else {
-                const d0 = document.querySelector('#datebox0');
-                const d1 = document.querySelector('#datebox1');
-                if (d0 && y1) {
-                  d0.value = /^\d{4}$/.test(y1) ? (y1 + "-01-01") : y1;
-                  d0.dispatchEvent(new Event('input', { bubbles: true }));
-                  d0.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-                if (d1 && y2) {
-                  d1.value = /^\d{4}$/.test(y2) ? (y2 + "-12-31") : y2;
-                  d1.dispatchEvent(new Event('input', { bubbles: true }));
-                  d1.dispatchEvent(new Event('change', { bubbles: true }));
-                }
+                return { ok: (!y1 || startYearInp?.value === String(y1).slice(0, 4)) && (!y2 || endYearInp?.value === String(y2).slice(0, 4)) };
               }
+              const d0 = document.querySelector('#datebox0');
+              const d1 = document.querySelector('#datebox1');
+              const v1 = y1 ? (/^\d{4}$/.test(y1) ? (y1 + "-01-01") : y1) : "";
+              const v2 = y2 ? (/^\d{4}$/.test(y2) ? (y2 + "-12-31") : y2) : "";
+              if (d0 && v1) {
+                d0.value = v1;
+                d0.dispatchEvent(new Event('input', { bubbles: true }));
+                d0.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              if (d1 && v2) {
+                d1.value = v2;
+                d1.dispatchEvent(new Event('input', { bubbles: true }));
+                d1.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              return { ok: (!v1 || d0?.value === v1) && (!v2 || d1?.value === v2) };
             }, { y1: PAYLOAD.yearFrom, y2: PAYLOAD.yearTo });
+            if (!yearRes.ok) failedFilters.push({ stage: "yearRange", yearFrom: PAYLOAD.yearFrom, yearTo: PAYLOAD.yearTo });
           }
 
-          // 4. 勾选来源类别复选框（CSSCI/北大核心/AMI/SCI/EI/CSCD）
           const sourceLogs = [];
           if (PAYLOAD.sourceKeys.length > 0 && PAYLOAD.docType === "journal") {
             const checked = await page.evaluate((keys) => {
@@ -709,7 +926,7 @@ async function main() {
                 const cb = document.querySelector('input[type="checkbox"][key="' + k + '"]');
                 if (cb && cb.offsetParent !== null) {
                   if (!cb.checked) cb.click();
-                  res.push({ key: k, ok: true, checked: cb.checked });
+                  res.push({ key: k, ok: !!cb.checked, checked: !!cb.checked });
                 } else {
                   res.push({ key: k, ok: false, reason: "当前频道未显示来源复选框 " + k });
                 }
@@ -717,16 +934,17 @@ async function main() {
               return res;
             }, PAYLOAD.sourceKeys);
             sourceLogs.push(...checked);
+            for (const sl of checked) {
+              if (!sl.ok) failedFilters.push({ stage: "source", ...sl });
+            }
           }
 
-          // 5. 提交检索
           await page.evaluate(() => {
             const btn = document.querySelector('input.btn-search, button.btn-search');
             btn?.click();
           });
           await page.waitForTimeout(3800);
 
-          // 6. 排序
           let sortRes = { applied: false };
           if (PAYLOAD.sort) {
             const sortLabels = { relevance: ["相关度"], "date-desc": ["发表时间"], "cite-desc": ["被引"], "download-desc": ["下载"] }[PAYLOAD.sort] || [];
@@ -738,30 +956,51 @@ async function main() {
               return { applied: true, matched: match.innerText.trim() };
             }, sortLabels);
             if (sortRes.applied) await page.waitForTimeout(2600);
+            else failedFilters.push({ stage: "sort", requested: PAYLOAD.sort, ...sortRes });
           }
 
-          // 7. 翻页
-          let pageRes = { paged: false };
+          let pageRes = { paged: true, actualPage: 1 };
           if (PAYLOAD.pageNum > 1) {
+            const beforeFirst = await page.evaluate(() => document.querySelector('table.result-table-list tbody tr td.name a.fz14')?.innerText?.trim() || "");
             pageRes = await page.evaluate((num) => {
               const link = [...document.querySelectorAll('.pagesnums a, #Page_next_top, .pages a')].find(a => a.innerText.trim() === String(num));
               if (link) { link.click(); return { paged: true, page: num }; }
               return { paged: false, reason: "未找到目标页码 " + num };
             }, PAYLOAD.pageNum);
-            if (pageRes.paged) await page.waitForTimeout(2600);
+            if (pageRes.paged) {
+              await page.waitForTimeout(2600);
+              const pageCheck = await page.evaluate((expected) => {
+                const curText = document.querySelector('.pagesnums .active, .pagesnums span.cur, .countPageMark')?.innerText?.trim() || "";
+                const curMatch = curText.match(/(\d+)/);
+                const actualPage = curMatch ? Number(curMatch[1]) : null;
+                const firstTitle = document.querySelector('table.result-table-list tbody tr td.name a.fz14')?.innerText?.trim() || "";
+                return { actualPage, firstTitle };
+              }, PAYLOAD.pageNum);
+              pageRes.actualPage = pageCheck.actualPage;
+              if (pageCheck.actualPage !== null && pageCheck.actualPage !== PAYLOAD.pageNum) {
+                pageRes.paged = false;
+                pageRes.reason = "翻页后激活页码为 " + pageCheck.actualPage + "，未匹配目标页 " + PAYLOAD.pageNum;
+              } else if (beforeFirst && pageCheck.firstTitle && beforeFirst === pageCheck.firstTitle && pageCheck.actualPage !== PAYLOAD.pageNum) {
+                pageRes.paged = false;
+                pageRes.reason = "翻页后结果列表未刷新";
+              }
+            }
+            if (!pageRes.paged) failedFilters.push({ stage: "page", requested: PAYLOAD.pageNum, ...pageRes });
           }
 
           const afterAuth = await detectCnkiAuthAndCaptcha(page);
           const extracted = await page.evaluate(({ limit, clsciOnly, clsciList }) => {
-            const clsciSet = new Set(clsciList);
+            const normJournal = (name) => String(name || "").replace(/[《》\s]/g, "").replace(/（/g, "(").replace(/）/g, ")").trim().toLowerCase();
+            const clsciNorm = clsciList.map(normJournal);
             const checkClsci = (src) => {
-              const s = String(src || "").replace(/\s+/g, "").trim();
-              for (const j of clsciSet) {
-                if (s === j || s.startsWith(j + "(") || s.startsWith(j + "（")) return true;
-              }
-              return false;
+              const s = normJournal(src);
+              if (!s) return false;
+              return clsciNorm.some((j) => s === j || s.startsWith(j + "("));
             };
             const totalText = document.querySelector('.pagerTitleCell em, #countPageDiv, .pagerTitleCell')?.innerText?.replace(/\s+/g, ' ').trim() || null;
+            const totalNumMatch = String(totalText || "").replace(/,/g, "").match(/(\d+)/);
+            const databaseTotal = totalNumMatch ? Number(totalNumMatch[1]) : null;
+            const zeroHitConfirmed = /抱歉|暂无数据|共\s*0\s*条|找到\s*0\s*条/.test(document.body?.innerText?.slice(0, 2000) || "") || databaseTotal === 0;
             const trs = [...document.querySelectorAll('table.result-table-list tbody tr')];
             const allRows = trs.map((tr) => {
               const a = tr.querySelector('td.name a.fz14');
@@ -783,26 +1022,42 @@ async function main() {
             const filtered = clsciOnly ? allRows.filter(r => r.isClsci) : allRows;
             return {
               totalText,
+              databaseTotal,
+              zeroHitConfirmed,
+              scannedCount: allRows.length,
               rawPageCount: allRows.length,
+              clsciMatchedCount: allRows.filter(r => r.isClsci).length,
               clsciMatchedInPage: allRows.filter(r => r.isClsci).length,
               rows: filtered.slice(0, limit).map((r, i) => ({ index: i + 1, ...r })),
             };
           }, { limit: PAYLOAD.limit, clsciOnly: PAYLOAD.clsciOnly, clsciList: PAYLOAD.clsciList });
 
+          if (extracted.scannedCount === 0 && !extracted.zeroHitConfirmed && !afterAuth.captchaRequired) {
+            failedFilters.push({ stage: "results", reason: "结果表格为空且未检测到明确的零命中提示，可能页面未刷新完成或被拦截" });
+          }
+
           let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
 
+          const incomplete = failedFilters.length > 0;
           emitResult({
-            ok: !afterAuth.captchaRequired,
+            ok: !afterAuth.captchaRequired && !incomplete,
+            incomplete,
+            failedFilters: incomplete ? failedFilters : undefined,
             spaceId: task.spaceId,
             spaceKept: !closedNow,
             loggedIn: afterAuth.loggedIn,
             orgName: afterAuth.orgName,
             captchaRequired: afterAuth.captchaRequired,
-            actionRequired: afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
-            message: afterAuth.captchaRequired ? "检索过程中触发知网人机验证，已移交控制权，请手动完成后继续。" : undefined,
+            actionRequired: afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
+            message: afterAuth.captchaRequired
+              ? "检索过程中触发知网人机验证，已移交控制权，请手动完成后继续。"
+              : (incomplete ? "部分检索条件、来源、排序或翻页未生效，已标记为不完整，请核对 failedFilters。" : undefined),
             query: { type: PAYLOAD.docType, conditions: PAYLOAD.conditions, sourceKeys: PAYLOAD.sourceKeys, clsciOnly: PAYLOAD.clsciOnly, yearFrom: PAYLOAD.yearFrom, yearTo: PAYLOAD.yearTo, sort: PAYLOAD.sort, page: PAYLOAD.pageNum },
+            clsciCatalog: PAYLOAD.clsciMeta,
+            filterScope: PAYLOAD.clsciOnly ? "current_page_only" : "unfiltered_page",
+            tabCheck,
             condLogs,
             sourceLogs,
             sortRes,
@@ -812,7 +1067,7 @@ async function main() {
           });
         }
       `,
-      { spaceId, keepSpace, allowExternalSpace, timeout, docType, conditions, sourceKeys, clsciOnly, clsciList: CLSCI_JOURNALS, yearFrom, yearTo, sort, pageNum, limit },
+      { spaceId, keepSpace, allowExternalSpace, timeout, docType, conditions, sourceKeys, clsciOnly, clsciList: CLSCI_JOURNALS, clsciMeta: CLSCI_CATALOG_META, yearFrom, yearTo, sort, pageNum, limit },
       { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "detail") {
@@ -868,6 +1123,12 @@ async function main() {
             const metaText = [...document.querySelectorAll('.top-space, .row, .row-1, .row-2')].map(r => r.innerText.replace(/\s+/g, ' ').trim()).join(" | ");
             const clcMatch = metaText.match(/分类号[：:]\s*([A-Z0-9.;]+)/);
             const pubTimeMatch = metaText.match(/在线公开时间[：:]\s*([\d\-: ]+)/);
+            const degreeUnitMatch = metaText.match(/学位授予单位[：:]\s*([^|]+)/);
+            const degreeYearMatch = metaText.match(/学位年度[：:]\s*(\d{4})/);
+            const degreeTypeMatch = (metaText + " " + document.title + " " + topTip).match(/(博士|硕士)(?:学位论文|论文)?/);
+            const dbCodeParam = (location.href.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i)?.[1] || "").toUpperCase();
+            const hiddenDb = document.querySelector('#paramdbcode, input[name="dbcode"], input[name="dbname"]')?.value?.toUpperCase() || "";
+            const dbCode = dbCodeParam || hiddenDb || null;
             const hasPdf = !!document.querySelector('#pdfDown');
             const hasCaj = !!document.querySelector('#cajDown');
             return {
@@ -877,6 +1138,10 @@ async function main() {
               authors: [...new Set(authors)],
               orgs: [...new Set(orgs)],
               topTip,
+              dbCode,
+              degreeType: degreeTypeMatch ? degreeTypeMatch[1] : null,
+              degreeUnit: degreeUnitMatch ? degreeUnitMatch[1].trim() : null,
+              degreeYear: degreeYearMatch ? degreeYearMatch[1] : null,
               abstract: abstractText,
               keywords,
               funds: [...new Set(funds)],
@@ -906,6 +1171,10 @@ async function main() {
           }
           items.push({
             ...doc,
+            dbType: target.meta?.dbType || doc.degreeType || null,
+            docType: target.meta?.docType || doc.degreeType || null,
+            source: target.meta?.source || null,
+            date: target.meta?.date || doc.degreeYear || null,
             requestedUrl: u,
             identityCheck,
             identityMismatch,
@@ -939,16 +1208,28 @@ async function main() {
       }
       if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
       if (Array.isArray(result.items)) {
-        result.items = result.items.map((it, idx) => ({
-          ...it,
-          ...buildCitationsForItem(it, idx + 1),
-        }));
+        result.items = result.items.map((it, idx) => {
+          const built = analyzeAndBuildItem(it, idx + 1);
+          return {
+            ...it,
+            ...built,
+            ok: Boolean(it.ok && built.completeness.ok),
+          };
+        });
+        const incompleteItemsCount = result.items.filter((x) => !x.completeness?.ok).length;
+        result.incompleteItemsCount = incompleteItemsCount;
+        if (incompleteItemsCount > 0) {
+          result.incomplete = true;
+          result.ok = false;
+        }
       }
     }
     }
   } else if (cmd === "journal") {
     if (!opts.name) throw new Error("journal 命令需要传入 --name <期刊名>，如 --name \"法学研究\"");
     const limit = parseIntOpt(opts.limit, 15, "limit");
+    const targetIssn = opts.issn ? String(opts.issn).trim() : null;
+    const targetCn = opts.cn ? String(opts.cn).trim() : null;
     result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网期刊导航");
@@ -974,7 +1255,9 @@ async function main() {
             if (btn) btn.click();
           });
           await page.waitForTimeout(2800);
-          const list = await page.evaluate((targetName) => {
+          const list = await page.evaluate(({ targetName, targetIssn, targetCn }) => {
+            const norm = (s) => String(s || "").replace(/[《》\s]/g, "").replace(/（/g, "(").replace(/）/g, ")").trim().toLowerCase();
+            const qNorm = norm(targetName);
             const cards = [...document.querySelectorAll('.re_brief, .list_tup li, .result-con-l li, .search-list li, dd')].map(el => {
               const a = el.querySelector('a[href*="/knavi/detail"], a[href*="journals/"]');
               if (!a) return null;
@@ -982,17 +1265,23 @@ async function main() {
               const titleLine = (el.querySelector('h1, h2, h3, .tit, a')?.innerText || "").split(/\n/)[0].trim();
               const compIf = text.match(/复合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
               const normIf = text.match(/综合影响因子[：:]\s*([\d.]+)/)?.[1] || null;
-              return { title: titleLine, href: a.href, compositeIF: compIf, comprehensiveIF: normIf, summary: text.slice(0, 180) };
+              const issn = text.match(/ISSN[：:\s]*([0-9]{4}-[0-9X]{4})/i)?.[1] || null;
+              const cn = text.match(/CN[：:\s]*([0-9]{2}-[0-9]{4}\/[A-Z0-9]+)/i)?.[1] || null;
+              const exactTitle = norm(titleLine) === qNorm;
+              const issnMatch = targetIssn ? (issn && issn.toUpperCase() === targetIssn.toUpperCase()) : false;
+              const cnMatch = targetCn ? (cn && cn.toUpperCase() === targetCn.toUpperCase()) : false;
+              return { title: titleLine, href: a.href, issn, cn, compositeIF: compIf, comprehensiveIF: normIf, exactTitle, issnMatch, cnMatch, summary: text.slice(0, 180) };
             }).filter(x => x && x.href && /detail/.test(x.href));
-            // 优先精确匹配刊名
-            cards.sort((a, b) => (b.title === targetName ? 1 : 0) - (a.title === targetName ? 1 : 0));
             return cards;
-          }, PAYLOAD.name);
+          }, { targetName: PAYLOAD.name, targetIssn: PAYLOAD.targetIssn, targetCn: PAYLOAD.targetCn });
+
+          const idMatches = list.filter((c) => (PAYLOAD.targetIssn && c.issnMatch) || (PAYLOAD.targetCn && c.cnMatch));
+          const exactMatches = idMatches.length > 0 ? idMatches : list.filter((c) => c.exactTitle);
+          const uniqueExact = exactMatches.length === 1 ? exactMatches[0] : null;
 
           let detail = null;
-          const best = list[0];
-          if (best?.href) {
-            await page.goto(best.href, { timeout: PAYLOAD.timeout });
+          if (uniqueExact?.href) {
+            await page.goto(uniqueExact.href, { timeout: PAYLOAD.timeout });
             await waitForDomReady(page, PAYLOAD.timeout);
             await page.waitForTimeout(2400);
             detail = await page.evaluate((limit) => {
@@ -1024,21 +1313,28 @@ async function main() {
           if (captchaRequired) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
 
+          const exactMatch = Boolean(uniqueExact);
           emitResult({
-            ok: !captchaRequired && list.length > 0,
+            ok: !captchaRequired && exactMatch,
+            exactMatch,
             spaceId: task.spaceId,
             spaceKept: !closedNow,
             captchaRequired,
-            actionRequired: captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            actionRequired: captchaRequired ? "USER_SOLVE_CAPTCHA" : (!exactMatch ? "SELECT_JOURNAL_CANDIDATE" : undefined),
+            message: !exactMatch && !captchaRequired
+              ? (list.length === 0
+                ? "未在知网期刊导航中检索到目标刊名：" + PAYLOAD.name
+                : "未找到唯一精确匹配的期刊身份（候选 " + list.length + " 条），已停止自动选用首位模糊结果；请核对 candidates 后使用准确刊名或 --issn / --cn 重试。")
+              : undefined,
             queryName: PAYLOAD.name,
             matchedCount: list.length,
-            candidates: list.slice(0, 5),
-            selected: best || null,
+            candidates: list.slice(0, 8),
+            selected: uniqueExact,
             detail,
           });
         }
       `,
-      { spaceId, keepSpace, allowExternalSpace, timeout, name: opts.name, limit },
+      { spaceId, keepSpace, allowExternalSpace, timeout, name: opts.name, targetIssn, targetCn, limit },
       { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "download") {
@@ -1296,7 +1592,9 @@ async function main() {
   if (!result?.ok) process.exitCode = 1;
 }
 
-main().catch((err) => {
-  console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  main().catch((err) => {
+    console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
+    process.exit(1);
+  });
+}

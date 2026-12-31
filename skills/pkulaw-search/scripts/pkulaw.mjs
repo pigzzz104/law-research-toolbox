@@ -210,6 +210,98 @@ function buildPkulawZoteroPayload(doc) {
   };
 }
 
+export function parsePkulawJudgmentSections(fullText) {
+  const raw = String(fullText || "").trim();
+  const bodyPresent = raw.length > 0;
+  const previewGateRe = /(开通VIP查看全文|购买VIP查看全文|暂无查看权限|无权查看全文|请登录后查看完整内容|登录后查看完整正文|仅展示部分内容)/;
+  const truncatedPreview = previewGateRe.test(raw) && raw.length < 1500;
+  const fullTextUsable = bodyPresent && !truncatedPreview;
+  if (!bodyPresent) {
+    return {
+      bodyPresent: false,
+      fullTextUsable: false,
+      bodyMissing: true,
+      truncatedPreview: false,
+      courtViewFound: false,
+      holdingFound: false,
+      boundaryAmbiguous: false,
+      courtView: null,
+      holding: null,
+    };
+  }
+
+  const lines = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const viewStartRe = /^(本院认为|本院再审认为|本院经审查认为|经审查，本院认为|本院经审理认为)/;
+  const lowerQuoteRe = /(一审法院认为|原审法院认为|原审认为|原判决认为|原裁定认为)/;
+  const holdingRe = /(判决如下|裁定如下|决定如下|调解协议如下)[：:]?/;
+  const signatureRe = /^(?:审\s*判\s*长|审\s*判\s*员|代理审判员|人民陪审员|书\s*记\s*员|法\s*官\s*助\s*理)(?:[\s：:]|$)|^[二〇零一二三四五六七八九十○Ｏ0-9]{4}年[一二三四五六七八九十0-9]{1,2}月[一二三四五六七八九十0-9]{1,3}日$|^附[：:]\s*相关法律条文/;
+
+  const viewCandidates = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    if (viewStartRe.test(lines[idx]) && !lowerQuoteRe.test(lines[idx].slice(0, 20))) {
+      viewCandidates.push(idx);
+    }
+  }
+  const courtViewIdx = viewCandidates.length > 0 ? viewCandidates[viewCandidates.length - 1] : -1;
+
+  const holdingCandidates = [];
+  const searchFrom = courtViewIdx >= 0 ? courtViewIdx : 0;
+  for (let idx = searchFrom; idx < lines.length; idx++) {
+    const m = lines[idx].match(holdingRe);
+    if (m) holdingCandidates.push({ idx, offset: m.index ?? 0 });
+  }
+  const chosenHolding = holdingCandidates.length > 0 ? holdingCandidates[0] : null;
+  const boundaryAmbiguous = viewCandidates.length > 1 || holdingCandidates.length > 1;
+
+  let courtView = null;
+  let holding = null;
+
+  if (courtViewIdx >= 0) {
+    if (chosenHolding) {
+      if (chosenHolding.idx === courtViewIdx) {
+        const beforePart = lines[courtViewIdx].slice(0, chosenHolding.offset).trim();
+        courtView = beforePart || null;
+      } else {
+        const viewLines = lines.slice(courtViewIdx, chosenHolding.idx);
+        const beforeInline = lines[chosenHolding.idx].slice(0, chosenHolding.offset).trim();
+        if (beforeInline) viewLines.push(beforeInline);
+        courtView = viewLines.join("\n") || null;
+      }
+    } else {
+      let endIdx = lines.length;
+      for (let idx = courtViewIdx + 1; idx < lines.length; idx++) {
+        if (signatureRe.test(lines[idx])) {
+          endIdx = idx;
+          break;
+        }
+      }
+      courtView = lines.slice(courtViewIdx, endIdx).join("\n") || null;
+    }
+  }
+
+  if (chosenHolding) {
+    const firstHoldingLine = lines[chosenHolding.idx].slice(chosenHolding.offset).trim();
+    const outLines = firstHoldingLine ? [firstHoldingLine] : [];
+    for (let idx = chosenHolding.idx + 1; idx < lines.length; idx++) {
+      if (signatureRe.test(lines[idx])) break;
+      outLines.push(lines[idx]);
+    }
+    holding = outLines.join("\n") || null;
+  }
+
+  return {
+    bodyPresent,
+    fullTextUsable,
+    bodyMissing: false,
+    truncatedPreview,
+    courtViewFound: Boolean(courtView),
+    holdingFound: Boolean(holding),
+    boundaryAmbiguous,
+    courtView,
+    holding,
+  };
+}
+
 function parseFilters(rawFilters) {
   return rawFilters.map((f) => {
     const idx = f.indexOf("=");
@@ -523,7 +615,11 @@ async function applySort(page, sortMode, isAdvanced) {
 }
 
 async function gotoResultPage(page, pageNum) {
-  if (!pageNum || pageNum <= 1) return { paged: false };
+  if (!pageNum || pageNum <= 1) return { paged: true, actualPage: 1 };
+  const beforeFirst = await page.evaluate(() => {
+    const a = document.querySelector('a[href*="/pfnl/"], a[href*="/chl/"]');
+    return a?.innerText?.trim() || "";
+  });
   const ok = await page.evaluate((num) => {
     const pagerLinks = [...document.querySelectorAll('.el-pager li, .pagination a, .page a, [class*="page"] a, [class*="pager"] li')]
       .filter(el => el.innerText.trim() === String(num) && el.offsetParent !== null);
@@ -538,7 +634,24 @@ async function gotoResultPage(page, pageNum) {
     }
     return { paged: false, reason: "未找到翻页控件" };
   }, pageNum);
-  if (ok.paged) await page.waitForTimeout(2600);
+  if (ok.paged) {
+    await page.waitForTimeout(2600);
+    const verify = await page.evaluate(() => {
+      const curEl = document.querySelector('.el-pager li.active, .pagination .active, .page .current, .page .cur');
+      const m = (curEl?.innerText || "").match(/\d+/);
+      const actualPage = m ? Number(m[0]) : null;
+      const firstTitle = document.querySelector('a[href*="/pfnl/"], a[href*="/chl/"]')?.innerText?.trim() || "";
+      return { actualPage, firstTitle };
+    });
+    ok.actualPage = verify.actualPage;
+    if (verify.actualPage !== null && verify.actualPage !== pageNum) {
+      ok.paged = false;
+      ok.reason = "翻页后激活页码为 " + verify.actualPage + "，未到达目标页 " + pageNum;
+    } else if (beforeFirst && verify.firstTitle && beforeFirst === verify.firstTitle && verify.actualPage !== pageNum) {
+      ok.paged = false;
+      ok.reason = "翻页后结果列表未刷新";
+    }
+  }
   return ok;
 }
 
@@ -836,32 +949,44 @@ async function main() {
             await humanWait(page, 3200, 4600);
           }
           const filterLogs = [];
+          const failedFilters = [];
           for (const f of PAYLOAD.filters) {
-            filterLogs.push(await applyCaseOrLawFacet(page, f.dim, f.value, false, PAYLOAD.db));
+            const fl = await applyCaseOrLawFacet(page, f.dim, f.value, false, PAYLOAD.db);
+            filterLogs.push(fl);
+            if (!fl.ok) failedFilters.push({ stage: "filter", ...fl });
           }
           const sortRes = await applySort(page, PAYLOAD.sort, false);
+          if (PAYLOAD.sort && !sortRes.applied) failedFilters.push({ stage: "sort", requested: PAYLOAD.sort, ...sortRes });
           const pageRes = await gotoResultPage(page, PAYLOAD.pageNum);
+          if (PAYLOAD.pageNum > 1 && !pageRes.paged) failedFilters.push({ stage: "page", requested: PAYLOAD.pageNum, ...pageRes });
           await humanReadScroll(page, 1);
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
           let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
+          const incomplete = failedFilters.length > 0;
           emitResult({
-            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited,
+            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !incomplete,
+            incomplete,
+            failedFilters: incomplete ? failedFilters : undefined,
             spaceId: task.spaceId,
             spaceKept: !closedNow,
             account: auth.account,
             captchaRequired: afterAuth.captchaRequired,
             rateLimited: afterAuth.rateLimited,
             rateLimitSignal: afterAuth.rateLimitSignal,
-            actionRequired: afterAuth.rateLimited ? "FALLBACK_TO_YUANDIAN" : afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            actionRequired: afterAuth.rateLimited
+              ? "FALLBACK_TO_YUANDIAN"
+              : afterAuth.captchaRequired
+                ? "USER_SOLVE_CAPTCHA"
+                : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
             fallbackRecommended: afterAuth.rateLimited || afterAuth.captchaRequired ? "yuandian" : undefined,
             message: afterAuth.rateLimited
               ? "检索过程中触发北大法宝限流风控（" + (afterAuth.rateLimitSignal || "访问过于频繁") + "），请立即回退至元典智库。"
               : afterAuth.captchaRequired
                 ? "检索过程中触发人机验证，已移交控制权，请用户手动完成后继续，或回退至元典智库。"
-                : undefined,
+                : (incomplete ? "部分筛选条件、排序或翻页未生效，已拒绝标记为完整结果，请核对 failedFilters。" : undefined),
             query: { db: PAYLOAD.db, q: PAYLOAD.q, filters: PAYLOAD.filters, sort: PAYLOAD.sort, page: PAYLOAD.pageNum },
             filterLogs,
             sortRes,
@@ -1007,30 +1132,47 @@ async function main() {
           await page.click('button.function-btn.el-button--primary', { label: "submit advanced search" });
           await humanWait(page, 3200, 4800);
           const filterLogs = [];
-          for (const f of PAYLOAD.filters) filterLogs.push(await applyCaseOrLawFacet(page, f.dim, f.value, true, PAYLOAD.db));
+          const failedFilters = [];
+          for (const fl of fieldLogs) {
+            if (fl.ok === false) failedFilters.push({ stage: "field", ...fl });
+          }
+          for (const f of PAYLOAD.filters) {
+            const fl = await applyCaseOrLawFacet(page, f.dim, f.value, true, PAYLOAD.db);
+            filterLogs.push(fl);
+            if (!fl.ok) failedFilters.push({ stage: "filter", ...fl });
+          }
           const sortRes = await applySort(page, PAYLOAD.sort, true);
+          if (PAYLOAD.sort && !sortRes.applied) failedFilters.push({ stage: "sort", requested: PAYLOAD.sort, ...sortRes });
           const pageRes = await gotoResultPage(page, PAYLOAD.pageNum);
+          if (PAYLOAD.pageNum > 1 && !pageRes.paged) failedFilters.push({ stage: "page", requested: PAYLOAD.pageNum, ...pageRes });
           await humanReadScroll(page, 1);
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
           let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
           else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
+          const incomplete = failedFilters.length > 0;
           emitResult({
-            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited,
+            ok: !afterAuth.captchaRequired && !afterAuth.rateLimited && !incomplete,
+            incomplete,
+            failedFilters: incomplete ? failedFilters : undefined,
             spaceId: task.spaceId,
             spaceKept: !closedNow,
             account: auth.account,
             captchaRequired: afterAuth.captchaRequired,
             rateLimited: afterAuth.rateLimited,
             rateLimitSignal: afterAuth.rateLimitSignal,
-            actionRequired: afterAuth.rateLimited ? "FALLBACK_TO_YUANDIAN" : afterAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
+            actionRequired: afterAuth.rateLimited
+              ? "FALLBACK_TO_YUANDIAN"
+              : afterAuth.captchaRequired
+                ? "USER_SOLVE_CAPTCHA"
+                : (incomplete ? "FILTER_OR_PAGE_FAILED" : undefined),
             fallbackRecommended: afterAuth.rateLimited || afterAuth.captchaRequired ? "yuandian" : undefined,
             message: afterAuth.rateLimited
               ? "高级检索过程中触发北大法宝限流风控（" + (afterAuth.rateLimitSignal || "访问过于频繁") + "），请立即回退至元典智库。"
               : afterAuth.captchaRequired
                 ? "高级检索过程中触发人机验证，已移交控制权，请用户手动完成后继续，或回退至元典智库。"
-                : undefined,
+                : (incomplete ? "部分高级检索字段、筛选条件、排序或翻页未生效，已标记为不完整，请核对 failedFilters。" : undefined),
             fieldLogs,
             filterLogs,
             sortRes,
@@ -1099,14 +1241,9 @@ async function main() {
               .find(el => el.offsetParent !== null && (el.innerText || "").trim().length > 0)
               || document.querySelector('#divFullText, .fulltext, .article-content, .content-box');
             const fullText = (fullTextEl?.innerText || "").trim();
-            const lines = fullText.split(/\n+/).map(s => s.trim()).filter(Boolean);
-            const courtViewIdx = lines.findIndex(l => /^(本院认为|本院再审认为|本院经审查认为|经审查，本院认为|本院经审理认为)/.test(l));
-            const holdingIdx = lines.findIndex((l, idx) => idx >= (courtViewIdx >= 0 ? courtViewIdx : 0) && /(判决如下|裁定如下|决定如下|调解协议如下)/.test(l));
-            const courtView = courtViewIdx >= 0 ? lines.slice(courtViewIdx, holdingIdx > courtViewIdx ? holdingIdx : Math.min(lines.length, courtViewIdx + 12)).join("\n") : null;
-            const holding = holdingIdx >= 0 ? lines.slice(holdingIdx, Math.min(lines.length, holdingIdx + 12)).join("\n") : null;
             const hasEditorial = /【裁判要旨】|【评析】|【案例评析】|【法宝评析】|编者按/.test(fullText.slice(0, 1500));
             const fbCodeMatch = (document.body?.innerText || "").match(/CLI\.[A-Z0-9]+\.\d+/i);
-            return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0].toUpperCase() : null, hasEditorial, fields, fullTextLength: fullText.length, courtView, holding, fullText };
+            return { url: location.href, pageTitle: document.title, title, fbCode: fbCodeMatch ? fbCodeMatch[0].toUpperCase() : null, hasEditorial, fields, fullTextLength: fullText.length, fullText };
           });
           items.push(doc);
         }
@@ -1149,10 +1286,22 @@ async function main() {
       }
       if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
       if (Array.isArray(result.items)) {
-        result.items = result.items.map((doc) => ({
-          ...doc,
-          zoteroPayload: buildPkulawZoteroPayload(doc),
-        }));
+        result.items = result.items.map((doc) => {
+          const parsed = parsePkulawJudgmentSections(doc.fullText);
+          const itemOk = Boolean(parsed.fullTextUsable && doc.title);
+          return {
+            ...doc,
+            ...parsed,
+            ok: itemOk,
+            zoteroPayload: itemOk ? buildPkulawZoteroPayload(doc) : undefined,
+          };
+        });
+        const invalidCount = result.items.filter((x) => !x.ok).length;
+        result.invalidCount = invalidCount;
+        if (invalidCount > 0 || result.items.length === 0) {
+          result.incomplete = true;
+          result.ok = false;
+        }
       }
     }
     }
@@ -1379,7 +1528,9 @@ async function main() {
   if (!result?.ok) process.exitCode = 1;
 }
 
-main().catch((err) => {
-  console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  main().catch((err) => {
+    console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
+    process.exit(1);
+  });
+}

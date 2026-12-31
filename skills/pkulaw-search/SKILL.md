@@ -47,9 +47,9 @@ description: Use when searching Chinese judicial cases or statutes on PKULaw (�
 | 关闭并清理浏览器空间 | `node "<skill-dir>/scripts/pkulaw.mjs" close --space-id <ID>` |
 | 确认解封后手动清除冷却期 | `node "<skill-dir>/scripts/pkulaw.mjs" clear-cooldown` |
 | **【元典回退】**检查 Token 与积分 | `node "<skill-dir>/scripts/yuandian.mjs" doctor` |
-| **【元典回退】**权威/普通/语义类案检索 | `node "<skill-dir>/scripts/yuandian.mjs" search-case --mode authoritative\|judicial\|semantic --q "关键词" --reasoning "本院认为关键词" --limit 10` |
+| **【元典回退】**权威/普通/语义类案检索 | 权威：`search-case --mode authoritative --q "关键词" --sources 指导性案例`；普通：`search-case --mode judicial --reasoning "本院认为关键词"`；语义：`search-case --mode semantic --q "自然语言问题" --court-level 最高` |
 | **【元典回退】**案例详情与原文 `.txt` 导出 | `node "<skill-dir>/scripts/yuandian.mjs" case-detail --from-file "<绝对路径>/yd_cases.json" --save-dir "<绝对路径目录>"` |
-| **【元典回退】**法规/法条检索与详情 | `node "<skill-dir>/scripts/yuandian.mjs" search-law --mode regulation\|article\|semantic --name "民法典" --q "违约金"` / `law-detail --name "中华人民共和国民法典" --article "585"` |
+| **【元典回退】**法规/法条检索与详情 | 法规：`search-law --mode regulation --name "民法典"`；法条：`search-law --mode article --name "民法典" --q "违约金"`；语义：`search-law --mode semantic --q "违约金过高如何调整"`；详情：`law-detail --name "中华人民共和国民法典" --article "585"` |
 | **【元典回退】**法律引用幻觉校验 | `node "<skill-dir>/scripts/yuandian.mjs" hall-detect --in "<绝对路径>/草稿.md"`，默认仅抽提结构化引用标识外发，原文外发须显式传 `--allow-raw-text --confirm-external-send` |
 
 ## 典型端到端工作流

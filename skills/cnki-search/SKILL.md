@@ -9,7 +9,7 @@ description: Use when searching Chinese academic papers, law journal articles, o
 
 ## 概述
 
-通过统一跨平台脚本 `scripts/cnki.mjs` 驱动 `ego-browser` 操作中国知网（`kns.cnki.net` / `navi.cnki.net`），覆盖环境自检、机构/个人登录态检查与手动登录移交、学术期刊与学位论文高级检索（含 CSSCI/北大核心/CLSCI 22 刊筛选）、详情元数据与去 DOI 引文生成、RIS/BibTeX 导出、期刊影响因子与目录查询以及带 `%PDF-` 验真的全文下载。
+通过统一跨平台脚本 `scripts/cnki.mjs` 驱动 `ego-browser` 操作中国知网，覆盖环境自检、机构与个人登录态核验、学术期刊与学位论文高级检索、CSSCI/北大核心/AMI 与 CLSCI 参考名录筛选、详情元数据与去 DOI 引文生成、RIS/BibTeX 导出、期刊影响因子与目录查询以及带格式验真的全文下载。
 
 ## 核心红线（环境、登录与核验边界）
 
@@ -44,7 +44,7 @@ description: Use when searching Chinese academic papers, law journal articles, o
 ## 深入参考文档
 
 - **前置依赖 `ego lite` 安装与排障（macOS / Windows）**：[references/setup-ego-lite.md](./references/setup-ego-lite.md)
-- **CNKI 高级检索字段、核心来源代码、CLSCI 22 刊名录与 DOM 细节**：[references/cnki-dom-and-filters.md](./references/cnki-dom-and-filters.md)
+- **CNKI 高级检索字段、核心来源代码、CLSCI 参考名录与 DOM 细节**：[references/cnki-dom-and-filters.md](./references/cnki-dom-and-filters.md)
 
 ## 常见误区与避坑
 
