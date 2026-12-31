@@ -1,11 +1,11 @@
 ---
 name: law-paper-writing
-description: Use when writing, diagnosing, outlining, reviewing, or publishing Chinese law papers, conducting doctrinal analysis (法教义学分析), legal case studies (案例研究/类案实证), literature reviews (文献综述), crafting law journal abstracts (法学核心期刊摘要), verifying statutes or judicial precedents, or generating standardized legal citations and references.
+description: Use when writing, diagnosing, outlining, revising, de-AI polishing, reviewing, or publishing Chinese law papers, conducting doctrinal analysis (法教义学分析), legal case studies (案例研究/类案实证), literature reviews (文献综述), crafting law journal abstracts (法学核心期刊摘要), verifying statutes or judicial precedents, generating standardized legal citations and references, or exporting formatted Word drafts with school templates and real footnotes.
 ---
 
 # 法学论文写作多智能体系统
 
-本系统基于何海波《法学论文写作》、中国政法大学《法学论文写作：方法与技巧十讲》、王雨磊《学术论文写作与发表指引》、四川大学《学术论文写作概论》以及上海财经大学法学学术写作专题规范构建，采用 10-Agent 协同分工与多源取证架构：学术文献由 `cnki-search` 检索中国知网，法条与司法判例由 `pkulaw-search` 检索北大法宝并在限流或非图形环境下由 `yuandian.mjs` 自动回退至元典智库 MCP，书目管理由 `zotero-mcp-server` 衔接本地 Zotero。
+本系统基于何海波《法学论文写作》、中国政法大学《法学论文写作：方法与技巧十讲》、王雨磊《学术论文写作与发表指引》、四川大学《学术论文写作概论》以及上海财经大学法学学术写作专题规范构建，采用多角色协同分工与多源取证架构：学术文献由 `cnki-search` 检索中国知网，法条与司法判例由 `pkulaw-search` 检索北大法宝并在限流或非图形环境下由 `yuandian.mjs` 自动回退至元典智库 MCP，书目管理由 `zotero-mcp-server` 衔接本地 Zotero。
 
 ## 前置运行门禁与工具状态路由
 
@@ -19,14 +19,14 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 
 ## 高校模板与院系规范自适应流程
 
-当用户提供所在高校的学位论文 Word 模板、格式规范文件或院系专门注释体例时，按以下四步自动适配，避免把默认期刊规则硬套到学位论文：
+当用户提供所在高校的学位论文 Word 模板、格式规范文件或院系专门注释体例时，按以下步骤自动适配，避免把默认期刊规则硬套到学位论文：
 
 1. **分级解析校规与院系细则**：先通读学校总规定与法学院等院系细则；二者冲突时以院系专门注释体例优先。将摘要字数上下限、是否允许“本文”、关键词数量、期刊引注是否加“载”、最低文献总数与外文篇数等要求写入本次任务的 `rules-config.json`，将页边距、字体字号、标题对齐、长引文字体及脚注编号方式写入 `style-config.json`。
 2. **只读探测学校 Word 模板**：运行 `node skills/law-paper-writing/scripts/export-docx.mjs --inspect-template <school.docx>`，提取模板内真实的样式 ID、分节与页边距信息以及段落索引，生成本次任务的 `template-map.json`，明确封面/摘要/关键词更新位、正文注入区间及模板说明段清理区间。
 3. **带校规配置写作与门禁校验**：按校规和院系注释体例撰写全文，并运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md> --rules-config rules-config.json` 验收通过。
 4. **套模直出与目录刷新提示**：运行 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --template <school.docx> --template-map template-map.json --style-config style-config.json --out <final.docx>`，自动保留模板封面、校徽图片、独创性声明、分节页码与目录域，并自动补齐真实 `word/footnotes.xml` 与 `updateFields` 标记；导出后提示用户在 Word 中打开并右键目录选择“更新域”刷新页码。
 
-## 10-Agent 协同分工与交接契约
+## 多角色协同分工与交接契约
 
 | 序号 | 智能体角色 | 核心职责 | 必读参考 | 强制交付物与完成判据 |
 | :---: | :--- | :--- | :--- | :--- |
@@ -56,7 +56,7 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 | 9. 论文审稿 | 帮忙看论文、模拟审稿、修改建议 | 选题 + 文献 + 理论 + 论证 + 规范 + 发表策略 | `de_ai_law_style.md`、`review_report_template.md` |
 | 10. 发表策略 | 投什么期刊、投稿建议、期刊分析 | CNKI 期刊实测 → 发表策略 | `publication_strategy.md`、`journals_cssci_law.md` |
 
-## 证据台账与严谨写作铁律
+## 证据台账与严谨写作规范
 
 1. 严禁编造素材：严禁编造论文文献、法律条文与司法解释、司法判例案号与裁判理由、实证统计数据或域外法条译文。
 2. 贯穿全流程的证据台账：每条进入正文的外部依据都须登记主张摘要、来源数据库、稳定标识或案号、原文具体页码或条文序号以及当前核验状态。默认状态为 `[待核验]`，只有在亲自读取原文全文或验证过权威下载件后，才允许升级为 `[原文核实]`；仅看过题录摘要的记为 `[摘要参考]`，来自他人转引的记为 `[二手引用]`。禁止将摘要参考或检索失败记录升格为原文依据。

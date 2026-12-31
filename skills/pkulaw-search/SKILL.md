@@ -1,9 +1,9 @@
 ---
 name: pkulaw-search
-description: Use when searching Chinese judicial cases or statutes on PKULaw (北大法宝, pkulaw.com) with anti-rate-limit pacing and automatic fallback to Yuandian (元典智库 MCP, open.chineselaw.com/mcp), filtering precedents by court level, reference tier, procedure, cause of action, or year, running advanced multi-field or section-scoped legal queries, or downloading official Word/PDF/TXT case documents.
+description: Use when searching Chinese judicial cases or statutes on PKULaw (北大法宝, pkulaw.com) with anti-rate-limit pacing and automatic fallback to Yuandian (元典智库 MCP, open.chineselaw.com/mcp), verifying statute validity, filtering precedents by court level, reference tier, procedure, cause of action, or year, running advanced multi-field or section-scoped legal queries, checking legal citation hallucinations via Yuandian, or downloading official Word/PDF/TXT case documents.
 ---
 
-# 北大法宝 V6 检索技能（含拟人抗风控 + 元典智库 MCP 无缝回退）
+# 北大法宝 V6 与元典智库 MCP 检索技能
 
 **前置运行时依赖**：
 - **主源（北大法宝 V6）**：Node.js ≥ 18 与已安装并完成首次 Onboarding 的 **ego lite**（支持 **macOS 与 Windows**；无需额外安装 `ego-browser` Skill）。
@@ -13,7 +13,7 @@ description: Use when searching Chinese judicial cases or statutes on PKULaw (�
 
 采用 **「北大法宝 V6 主检索（`scripts/pkulaw.mjs`）＋ 元典智库 MCP 回退（`scripts/yuandian.mjs` 或原生 `yuandian` MCP）」** 双源架构：
 - 主源 `pkulaw.mjs` 内置**跨进程单并发互斥锁、持久化节流账本、风控冷却保护、拟人逐字输入与阅读滚动**，覆盖司法案例 16 维筛选、法律法规 7 维筛选及官方 Word/WPS/PDF/TXT 下载；
-- 回退源 `yuandian.mjs` 在法宝限流、滑块受阻、无账号、未装 `ego lite` 或需自然语言语义检索/单条法条定位时零摩擦接管，并输出统一格式的 `courtView`、`holding` 与 `zoteroPayload`。
+- 回退源 `yuandian.mjs` 在法宝限流、滑块受阻、无账号、未装 `ego lite` 或需自然语言语义检索/单条法条定位时自动接管，并输出统一格式的 `courtView`、`holding` 与 `zoteroPayload`。
 
 ## 核心红线（防限流风控、回退切换与安全边界）
 
@@ -63,7 +63,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" login-check --keep-space
 # 2. 高级检索：限定“法院认为”段落避免起诉状噪音，再按法院级别过滤并排序
 node "<skill-dir>/scripts/pkulaw.mjs" advanced --space-id 16 --keep-space --fulltext "合同解除 可得利益" --fulltext2 "减损义务" --section "法院认为" --filter "法院级别=高级人民法院" --sort date-desc --limit 10 --out "<绝对路径>/search_res.json"
 
-# 3. 抓取候选案例完整正文与裁判主文，保存结构化核验档（内置 1.8s 节流防验证码）
+# 3. 抓取候选案例完整正文与裁判主文，保存结构化核验档，默认 4s ±30% 节流防风控
 node "<skill-dir>/scripts/pkulaw.mjs" detail --space-id 16 --keep-space --urls-file "<绝对路径>/search_res.json" --out "<绝对路径>/verified_cases.json"
 
 # 4. 下载最终入选案例或法律法规的官方 Word / PDF / TXT（默认保留字段信息、去除法宝联想）
@@ -85,7 +85,7 @@ node "<skill-dir>/scripts/pkulaw.mjs" close --space-id 16
 - **前置依赖 `ego lite` 安装与排障指南（macOS / Windows）**：阅读 [references/setup-ego-lite.md](./references/setup-ego-lite.md)
 - **元典智库 MCP 回退首次配置 Token 与工具映射指南**：阅读 [references/setup-yuandian-mcp.md](./references/setup-yuandian-mcp.md)
 - **页面字段、16 维案例/7 维法规筛选对照表、排序与下载细节**：阅读 [references/pkulaw-dom-and-filters.md](./references/pkulaw-dom-and-filters.md)
-- **类案检索策略、参照级别位阶与核验防反杀纪律**：阅读 [references/legal-research-rigor.md](./references/legal-research-rigor.md)
+- **类案检索策略、参照级别位阶与核验底线**：阅读 [references/legal-research-rigor.md](./references/legal-research-rigor.md)
 
 ## 常见误区与避坑
 
