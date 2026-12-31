@@ -6,6 +6,7 @@
 - 规范与判例检索：协同 `pkulaw-search` 检索北大法宝，遇限流或无浏览器环境时由 `yuandian.mjs` 自动回退至元典智库 MCP，支持法律规范版本核验、司法判例多维筛选与全文结构提取。
 - 文献管理联动：选配 `zotero-mcp-server`，写入前经 `ensure-zotero` 与 `zotero_write_capabilities` 核验本地就绪状态，未安装或未授权时自动导出标准 `.ris` 与 `.bib` 文件。
 - 去 AI 与质量门禁：内置 `references/source-verbatim.md` 原始逐字稿、`references/de_ai_law_style.md` 润色规范及零依赖门禁脚本 `scripts/check-paper.mjs`，在正文、摘要、引注与合稿阶段自动检测违规表达、脚注脱节与残留占位。
+- Word 成稿直出：内置零依赖原生 OOXML 导出脚本 `scripts/export-docx.mjs`，直接将 Markdown 论文转为带真实 Word 页下注、三线表、法条引用块与悬挂缩进参考文献的 `.docx` 文档，支持 `journal` 法学期刊预设、`thesis` 学位论文预设及自定义 `--style-config` 样式。
 
 ## 10-Agent 分工
 

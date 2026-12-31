@@ -15,7 +15,7 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 2. Zotero 三态门禁：拟执行本地文献归档时，优先调用 `node skills/cnki-search/scripts/cnki.mjs ensure-zotero` 或 `node skills/pkulaw-search/scripts/pkulaw.mjs ensure-zotero` 启动桌面端并确认本地读取就绪；写入前再经 MCP 调用 `zotero_write_capabilities` 检查本地写入授权，仅在本地写入明确就绪时入库，缺失授权时提示用户执行 `zotero_authorize_local_writes` 或升级至 Zotero 10+，不得未经授权切换至云端 `hybrid` 写入；未安装或不可写时自动导出无 DOI 的 `.ris`、`.bib` 与 Markdown 清单。若此前在桌面端关闭期间触发过 60 秒失败缓存，待缓存过期后再复核或重连 MCP。
 3. 知网检索门禁：调用 `cnki.mjs` 执行期刊/硕博检索、CLSCI 2024–2026 名录过滤、详情抽取与 PDF/CAJ 验真下载；同一知网站点任务必须串行执行，严禁多子任务并发共用同一浏览器空间。
 4. 北大法宝与元典回退门禁：优先调用 `pkulaw.mjs` 采集现行或基准日法条、司法解释与裁判文书全文；遇限流、登录受阻或无浏览器环境时切换至 `yuandian.mjs` 执行检索与详情补采，逐案记录实际来源库、文书标识与核验方式，并遵守跨库去重和外发脱敏红线。
-5. 去 AI 与成稿交付门禁：正文、摘要、引注或全文初稿交付前，必须运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md>`，自动返工最多两轮；硬失败项归零且证据台账无越级引用后方可进入交付或 Word 导出阶段。
+5. 去 AI 与成稿交付门禁：正文、摘要、引注或全文初稿交付前，必须运行 `node skills/law-paper-writing/scripts/check-paper.mjs <draft.md>`，自动返工最多两轮；硬失败项归零且证据台账无越级引用后，再调用 `node skills/law-paper-writing/scripts/export-docx.mjs <draft.md> --out <paper.docx> --preset journal|thesis` 生成带 Word 真实页下注、三线表与法学排版的 `.docx` 成稿。
 
 ## 10-Agent 协同分工与交接契约
 
@@ -61,5 +61,5 @@ description: Use when writing, diagnosing, outlining, reviewing, or publishing C
 
 - 核心规范：[core_principles.md](./references/core_principles.md) ｜ [de_ai_law_style.md](./references/de_ai_law_style.md) ｜ [source-verbatim.md](./references/source-verbatim.md) ｜ [doctrinal_research.md](./references/doctrinal_research.md) ｜ [case_study_method.md](./references/case_study_method.md) ｜ [argument_structure.md](./references/argument_structure.md) ｜ [abstract_writing.md](./references/abstract_writing.md) ｜ [citation_rules.md](./references/citation_rules.md) ｜ [publication_strategy.md](./references/publication_strategy.md) ｜ [journals_cssci_law.md](./references/journals_cssci_law.md)
 - 工具集成：[cnki_integration.md](./references/cnki_integration.md) ｜ [pkulaw_integration.md](./references/pkulaw_integration.md) ｜ [setup-zotero-mcp.md](./references/setup-zotero-mcp.md)
-- 自动化校验脚本：[check-paper.mjs](./scripts/check-paper.mjs)
+- 自动化校验与导出脚本：[check-paper.mjs](./scripts/check-paper.mjs) ｜ [export-docx.mjs](./scripts/export-docx.mjs)
 - 输出模板：[topic_diagnosis_template.md](./assets/topic_diagnosis_template.md) ｜ [literature_review_template.md](./assets/literature_review_template.md) ｜ [outline_template.md](./assets/outline_template.md) ｜ [doctrinal_analysis_template.md](./assets/doctrinal_analysis_template.md) ｜ [case_study_template.md](./assets/case_study_template.md) ｜ [case_coding_template.md](./assets/case_coding_template.md) ｜ [abstract_writing_template.md](./assets/abstract_writing_template.md) ｜ [review_report_template.md](./assets/review_report_template.md)

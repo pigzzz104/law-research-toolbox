@@ -8,9 +8,9 @@
 
 | 技能 | 定位 | 核心能力 |
 | :--- | :--- | :--- |
-| **`law-paper-writing`** | 顶层法学论文写作编排中枢 | 基于四部权威法学写作教材构建 10-Agent 协同体系，覆盖选题诊断、文献综述、大纲设计、法教义学分析、案例/类案实证研究、核心期刊摘要、初稿撰写、规范审查、模拟审稿与发表策略 10 大模式 |
+| **`law-paper-writing`** | 顶层法学论文写作编排中枢 | 基于四部权威法学写作教材与上财法学去 AI 规范构建 10-Agent 协同体系，覆盖选题诊断、文献综述、大纲设计、法教义学分析、案例/类案实证研究、核心期刊摘要、初稿撰写、规范审查、模拟审稿与发表策略 10 大模式，内置 `check-paper.mjs` 去 AI 门禁与 `export-docx.mjs` 原生 Word 成稿导出器 |
 | **`cnki-search`** | 中国知网自动化检索 | 学术期刊与学位论文高级检索、CSSCI/北大核心/AMI 与 CLSCI 核心刊参考名录筛选、详情元数据与去 DOI 引文、`.ris`/`.bib` 书目导出、CNKI 期刊导航影响因子与最新目录、带格式验真的全文下载 |
-| **`pkulaw-search`** | 北大法宝 V6 自动化检索 + 元典智库回退 | 司法案例（16 维筛选、段落限定“法院认为/裁判结果”、词距检索）与法律法规（7 维筛选、现行有效性核验）、拟人防限流节流与冷却保护、官方 Word/WPS/PDF/TXT 下载，并内置 **元典智库 MCP** 作为限流/无浏览器时的法条与类案无缝回退源 |
+| **`pkulaw-search`** | 北大法宝 V6 自动化检索 + 元典智库回退 | 司法案例（16 维筛选、段落限定“法院认为/裁判结果”、词距检索）与法律法规（7 维筛选、现行有效性核验）、拟人防限流节流与冷却保护、官方 Word/WPS/PDF/TXT 下载，并内置 **元典智库 MCP** 作为限流或无浏览器时的法条与类案自动回退源 |
 
 ---
 
@@ -49,7 +49,7 @@
 - 未安装或写入受阻时，知网文献可通过 `cnki.mjs cite --ris refs.ris` 导出 `.ris`/`.bib`，法宝与元典法律条目通过 `zoteroPayload.cslJson` 与 `zoteroPayload.offlineRis` 保留正确 `CASE`/`STAT` 类型离线归档。详见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
 
 ### 3. 强烈推荐选配：元典智库 MCP（北大法宝限流/无浏览器时的法条与类案回退源）
-本插件**不内置任何 API Token**，也不在插件级 `mcp_config.json` 中强绑。当北大法宝触发限流风控、滑块受阻、未安装 `ego lite` 或需要自然语言语义找类案/按条号查法条时，可无缝回退至 **元典智库开放平台 MCP**：
+本插件**不内置任何 API Token**，也不在插件级 `mcp_config.json` 中强绑。当北大法宝触发限流风控、滑块受阻、未安装 `ego lite` 或需要自然语言语义找类案与按条号查法条时，可自动回退至 **元典智库开放平台 MCP**：
 
 1. 前往 <https://open.chineselaw.com/> 注册登录并获取你的个人 API Token；
 2. 在 Agent 的全局 `mcp_config.json` 中添加（将 `<YOUR_YUANDIAN_API_TOKEN>` 替换为你的真实 Token，或设置环境变量 `YUANDIAN_API_TOKEN`）：
@@ -113,21 +113,24 @@ law-research-toolbox/
     ├── law-paper-writing/
     │   ├── SKILL.md
     │   ├── README.md
+    │   ├── scripts/{check-paper.mjs, export-docx.mjs}
     │   ├── references/
     │   │   ├── cnki_integration.md
     │   │   ├── pkulaw_integration.md
     │   │   ├── setup-zotero-mcp.md
-    │   │   └── ...（四部教材方法论、引注规范与 CSSCI 法学刊名录）
+    │   │   ├── source-verbatim.md
+    │   │   ├── de_ai_law_style.md
+    │   │   └── ...四部教材写作规范、引注规范与 2025-2026 CSSCI 法学刊名录
     │   └── assets/
-    │       └── ...（8 套法学写作与实证案例编码模板）
+    │       └── ...8 套法学写作与实证案例编码模板
     ├── cnki-search/
     │   ├── SKILL.md
     │   ├── scripts/{ego-runtime.mjs, cnki.mjs}
     │   └── references/{setup-ego-lite.md, cnki-dom-and-filters.md}
     └── pkulaw-search/
         ├── SKILL.md
-        ├── scripts/{ego-runtime.mjs, pkulaw.mjs}
-        └── references/{setup-ego-lite.md, pkulaw-dom-and-filters.md, legal-research-rigor.md}
+        ├── scripts/{ego-runtime.mjs, pkulaw.mjs, yuandian.mjs}
+        └── references/{setup-ego-lite.md, pkulaw-dom-and-filters.md, legal-research-rigor.md, setup-yuandian-mcp.md}
 ```
 
 ## 合规与使用声明
