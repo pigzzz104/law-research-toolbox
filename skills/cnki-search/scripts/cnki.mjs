@@ -7,9 +7,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  acquireSiteRateGuard,
+  clearSiteCooldown,
   closeTaskSpaceById,
   ensureZoteroRunning,
-  loadUrlsFromOpts,
+  getRateGuardStatus,
+  loadTargetsFromOpts,
   parseBool,
   parseCliArgs,
   parseIntOpt,
@@ -51,8 +54,9 @@ const USAGE = `中国知网 (CNKI) 浏览器自动化检索工具 (cnki.mjs)
   node cnki.mjs <命令> [选项]
 
 命令:
-  doctor         检查运行环境（Node.js 版本、ego-browser 运行态与可选 zotero-mcp）
+  doctor         检查运行环境（Node.js 版本、ego-browser 运行态、并发冷却与可选 zotero-mcp）
   ensure-zotero  检查 Zotero 桌面端与本地 API 是否就绪，未运行时自动后台启动并等待就绪
+  clear-cooldown 清除本地记录的知网验证冷却期
   login-check    检查知网机构/个人登录态；未登录时打开页面并移交用户手动登录
   wait-login     在用户手动登录或过验证码后复核登录态并接管会话
   search         基础/高级检索（支持学术期刊/学位论文 + CSSCI/北大核心/CLSCI 筛选 + 排序翻页）
@@ -65,7 +69,12 @@ const USAGE = `中国知网 (CNKI) 浏览器自动化检索工具 (cnki.mjs)
 通用选项:
   --space-id <N>         复用已有的 ego-browser TaskSpace ID
   --keep-space           命令结束后不关闭 TaskSpace
+  --allow-external-space 显式授权复用或关闭非本站点登记的 TaskSpace
   --timeout <ms>         页面导航超时毫秒数（默认 30000）
+  --ignore-cooldown      忽略本地记录的冷却期强制继续
+  --no-throttle          跳过跨命令串行节流等待（仅调试用）
+  --allow-partial        上游结果不完整时显式授权部分处理
+  --overwrite            单篇 --out 目标已存在时显式允许覆盖
   --out <path>           保存 JSON 结果到绝对路径
 
 search 选项:
@@ -193,10 +202,26 @@ function buildCitationsForItem(item, index = 1) {
     }).filter(([, v]) => v !== undefined && v !== null && v !== ""),
   );
 
+  const rawUrl = item.url || item.href || "";
+  const fnMatch = rawUrl.match(/[?&](?:filename|FileName)=([^&]+)/i);
+  const dbMatch = rawUrl.match(/[?&](?:dbname|DbName|dbcode|DbCode)=([^&]+)/i);
+  const stableId = fnMatch ? `${(dbMatch?.[1] || "").toUpperCase()}:${fnMatch[1].toUpperCase()}` : "";
+  const dedupeKey = stableId
+    ? `cnki|${stableId}`
+    : [
+        "cnki",
+        title.replace(/\s+/g, ""),
+        authors[0] || "",
+        year || "",
+        (isThesis ? school : journal).replace(/\s+/g, ""),
+      ].join("|");
+
   return {
     citationGbt: stripDoi(gbt),
     citationLaw: stripDoi(lawFootnote),
     parsedMeta: { journal, year, volume, issue, pages },
+    dedupeKey,
+    dedupeQuery: title || stableId,
     cslJson,
     zoteroItem: {
       itemType: isThesis ? "thesis" : "journalArticle",
@@ -305,8 +330,8 @@ async function detectCnkiAuthAndCaptcha(page) {
 }
 `;
 
-function runCnki(jsBody, payload) {
-  return runEgoScript(jsBody, payload, { extraHelpers: CNKI_HELPERS });
+function runCnki(jsBody, payload, { onChildSpawn = null } = {}) {
+  return runEgoScript(jsBody, payload, { extraHelpers: CNKI_HELPERS, site: "cnki", onChildSpawn });
 }
 
 function normalizeFieldCode(f) {
@@ -352,14 +377,31 @@ function normalizeSourceKeys(raw) {
 async function main() {
   const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
     multiFlags: ["url"],
-    boolFlags: ["keep-space", "clsci", "no-start", "help"],
+    boolFlags: [
+      "keep-space",
+      "clsci",
+      "no-start",
+      "allow-external-space",
+      "no-throttle",
+      "ignore-cooldown",
+      "allow-partial",
+      "overwrite",
+      "help",
+    ],
   });
 
   if (cmd === "doctor") {
-    const doc = runDoctor("cnki-search");
+    const doc = await runDoctor("cnki-search");
     doc.zoteroMcp.runtime = await probeZoteroLocalApi(1200);
+    doc.rateLimitGuard = getRateGuardStatus("cnki");
     console.log(JSON.stringify(doc, null, 2));
     if (!doc.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "clear-cooldown") {
+    const res = clearSiteCooldown("cnki", { scope: "all" });
+    console.log(JSON.stringify({ ok: true, ...res, status: getRateGuardStatus("cnki") }, null, 2));
     return;
   }
 
@@ -436,13 +478,50 @@ async function main() {
 
   const spaceId = parseIntOpt(opts["space-id"], null, "space-id");
   const keepSpace = parseBool(opts["keep-space"], false);
+  const allowExternalSpace = parseBool(opts["allow-external-space"], false);
+  const allowPartial = parseBool(opts["allow-partial"], false);
+  const overwrite = parseBool(opts.overwrite, false);
+  const ignoreCooldown = parseBool(opts["ignore-cooldown"], false);
+  const noThrottle = parseBool(opts["no-throttle"], false);
   const timeout = parseIntOpt(opts.timeout, 30000, "timeout");
+  const guardedCommands = new Set(["search", "detail", "journal", "download"]);
+  let guard = null;
   let result;
 
+  if (guardedCommands.has(cmd)) {
+    guard = await acquireSiteRateGuard("cnki", {
+      minGapMs: 1500,
+      maxGapMs: 3000,
+      burstThreshold: 12,
+      burstMinGapMs: 3000,
+      burstMaxGapMs: 5500,
+      ignoreCooldown,
+      noThrottle,
+    });
+    if (!guard.allowed) {
+      const blocked = {
+        ok: false,
+        captchaCooldown: !!guard.inCaptchaCooldown,
+        lockTimeout: !!guard.lockTimeout,
+        cooldownRemainingSec: guard.cooldownRemainingSec || 0,
+        recentRequests10m: guard.recentRequests10m || 0,
+        actionRequired: guard.inCooldown ? "WAIT_COOLDOWN_OR_LOGIN" : "WAIT_CONCURRENT_LOCK",
+        message: guard.inCooldown
+          ? `中国知网当前处于验证冷却期（剩余约 ${guard.cooldownRemainingSec} 秒；原因：${guard.cooldownReason}）。请完成验证后执行 wait-login 或 clear-cooldown。`
+          : `中国知网跨进程串行保护：${guard.cooldownReason}。请避免并发复用同一任务空间。`,
+      };
+      console.log(JSON.stringify(blocked, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  try {
+
   if (cmd === "close") {
-    result = closeTaskSpaceById(spaceId);
+    result = await closeTaskSpaceById(spaceId, { site: "cnki", allowExternalSpace });
   } else if (cmd === "login-check") {
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         await page.goto("https://kns.cnki.net/kns8s/AdvSearch", { timeout: PAYLOAD.timeout });
@@ -468,21 +547,21 @@ async function main() {
               : "未检测到知网机构或个人登录态。已打开登录入口并移交控制权，请手动登录（支持账号密码、微信扫码或 CARSI 高校机构认证）后告知继续。",
           });
         } else {
-          if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          const fin = await finishActiveTask();
           emitResult({
             ok: true,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace,
+            spaceKept: !fin.closed,
             ...auth,
             message: "中国知网已处于可用登录态" + (auth.orgName ? "（机构：" + auth.orgName + "）" : "") + (auth.userName ? "（账号：" + auth.userName + "）" : ""),
           });
         }
       `,
-      { spaceId, timeout, keepSpace },
+      { spaceId, timeout, keepSpace, allowExternalSpace },
     );
   } else if (cmd === "wait-login") {
     if (spaceId === null) throw new Error("wait-login 命令需要传入 --space-id <N>");
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         await page.waitForTimeout(1000);
@@ -506,8 +585,9 @@ async function main() {
             : (auth.captchaRequired ? "仍存在人机验证，已重新移交控制权，请手动完成后告知继续。" : "仍未检测到登录态，已重新移交控制权，请完成登录后告知继续。"),
         });
       `,
-      { spaceId, timeout },
+      { spaceId, timeout, allowExternalSpace },
     );
+    if (result?.ok) clearSiteCooldown("cnki", { scope: "captcha" });
   } else if (cmd === "search") {
     const docType = (opts.type || "journal").toLowerCase();
     const clsciOnly = parseBool(opts.clsci, false);
@@ -527,7 +607,7 @@ async function main() {
     const pageNum = parseIntOpt(opts.page, 1, "page");
     const limit = parseIntOpt(opts.limit, 20, "limit");
 
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         await page.goto("https://kns.cnki.net/kns8s/AdvSearch", { timeout: PAYLOAD.timeout });
@@ -709,13 +789,14 @@ async function main() {
             };
           }, { limit: PAYLOAD.limit, clsciOnly: PAYLOAD.clsciOnly, clsciList: PAYLOAD.clsciList });
 
+          let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
 
           emitResult({
             ok: !afterAuth.captchaRequired,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace || afterAuth.captchaRequired,
+            spaceKept: !closedNow,
             loggedIn: afterAuth.loggedIn,
             orgName: afterAuth.orgName,
             captchaRequired: afterAuth.captchaRequired,
@@ -731,19 +812,32 @@ async function main() {
           });
         }
       `,
-      { spaceId, keepSpace, timeout, docType, conditions, sourceKeys, clsciOnly, clsciList: CLSCI_JOURNALS, yearFrom, yearTo, sort, pageNum, limit },
+      { spaceId, keepSpace, allowExternalSpace, timeout, docType, conditions, sourceKeys, clsciOnly, clsciList: CLSCI_JOURNALS, yearFrom, yearTo, sort, pageNum, limit },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "detail") {
-    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
-    if (urls.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
+    const loaded = loadTargetsFromOpts(opts.url, opts["urls-file"], { allowPartial });
+    if (loaded.blocked) {
+      result = {
+        ok: false,
+        upstreamIncomplete: true,
+        upstreamStatus: loaded.upstreamStatus,
+        skippedCount: loaded.skippedCount,
+        actionRequired: "UPSTREAM_INCOMPLETE",
+        error: "上游检索结果不完整或失败，默认拒绝继续提取详情。如确需处理已取得的部分链接，请传入 --allow-partial。",
+      };
+    } else {
+    const targets = loaded.targets;
+    if (targets.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
     const delay = parseIntOpt(opts.delay, 2200, "delay");
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网检索");
         const items = [];
         let stoppedForAuth = null;
-        for (let i = 0; i < PAYLOAD.urls.length; i++) {
-          const u = PAYLOAD.urls[i];
+        for (let i = 0; i < PAYLOAD.targets.length; i++) {
+          const target = PAYLOAD.targets[i];
+          const u = target.url;
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
           await waitForDomReady(page, PAYLOAD.timeout);
@@ -756,9 +850,9 @@ async function main() {
           }
           const doc = await page.evaluate(() => {
             const title = document.querySelector('.wx-tit h1')?.innerText?.replace(/\s+/g, ' ').trim() || document.title;
+            const hasDetailDom = Boolean(document.querySelector('.wx-tit h1, #ChDivSummary, #authorpart, .top-tip'));
             const orgs = [...document.querySelectorAll('.orgn a, .wx-tit h3:not(#authorpart) a')].map(e => e.innerText.trim()).filter(Boolean);
             const orgSet = new Set(orgs);
-            // 仅从 #authorpart 提取作者，严防混入第二个 h3.author（作者单位）
             const authorNodes = document.querySelectorAll('#authorpart a').length > 0
               ? [...document.querySelectorAll('#authorpart a')]
               : [...document.querySelectorAll('#authorpart span')];
@@ -778,6 +872,7 @@ async function main() {
             const hasCaj = !!document.querySelector('#cajDown');
             return {
               url: location.href,
+              hasDetailDom,
               title,
               authors: [...new Set(authors)],
               orgs: [...new Set(orgs)],
@@ -791,13 +886,41 @@ async function main() {
               hasCaj,
             };
           });
-          items.push(doc);
+          const reqFn = (u.match(/[?&](?:filename|FileName)=([^&]+)/i)?.[1] || "").toUpperCase();
+          const gotFn = (String(doc.url || "").match(/[?&](?:filename|FileName)=([^&]+)/i)?.[1] || "").toUpperCase();
+          const expectedTitle = String(target.meta?.title || "").replace(/\s+/g, "");
+          const actualTitle = String(doc.title || "").replace(/\s+/g, "");
+          let identityCheck = "unverified_single_url";
+          let identityMismatch = false;
+          if (!doc.hasDetailDom) {
+            identityCheck = "non_detail_page";
+            identityMismatch = true;
+          } else if (reqFn && gotFn && reqFn !== gotFn) {
+            identityCheck = "filename_mismatch";
+            identityMismatch = true;
+          } else if (expectedTitle && actualTitle && !actualTitle.includes(expectedTitle.slice(0, 12)) && !expectedTitle.includes(actualTitle.slice(0, 12))) {
+            identityCheck = "title_mismatch";
+            identityMismatch = true;
+          } else if (reqFn || expectedTitle) {
+            identityCheck = "verified";
+          }
+          items.push({
+            ...doc,
+            requestedUrl: u,
+            identityCheck,
+            identityMismatch,
+            ok: !identityMismatch,
+          });
         }
-        if (!stoppedForAuth && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        let closedNow = false;
+        if (!stoppedForAuth) {
+          const fin = await finishActiveTask();
+          closedNow = !!fin.closed;
+        }
         emitResult({
-          ok: !stoppedForAuth,
+          ok: !stoppedForAuth && items.every(it => !it.identityMismatch),
           spaceId: task.spaceId,
-          spaceKept: PAYLOAD.keepSpace || !!stoppedForAuth,
+          spaceKept: !closedNow,
           actionRequired: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN") : undefined,
           message: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "获取详情时触发人机验证，已移交控制权。" : "需要登录知网，已移交控制权。") : undefined,
           count: items.length,
@@ -805,18 +928,28 @@ async function main() {
           items,
         });
       `,
-      { spaceId, keepSpace, timeout, urls, delay },
+      { spaceId, keepSpace, allowExternalSpace, timeout, targets, delay },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
-    if (result?.ok && Array.isArray(result.items)) {
-      result.items = result.items.map((it, idx) => ({
-        ...it,
-        ...buildCitationsForItem(it, idx + 1),
-      }));
+    if (result && typeof result === "object") {
+      if (loaded.upstreamStatus.upstreamIncomplete) {
+        result.upstreamIncomplete = true;
+        result.upstreamStatus = loaded.upstreamStatus;
+        result.ok = false;
+      }
+      if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
+      if (Array.isArray(result.items)) {
+        result.items = result.items.map((it, idx) => ({
+          ...it,
+          ...buildCitationsForItem(it, idx + 1),
+        }));
+      }
+    }
     }
   } else if (cmd === "journal") {
     if (!opts.name) throw new Error("journal 命令需要传入 --name <期刊名>，如 --name \"法学研究\"");
     const limit = parseIntOpt(opts.limit, 15, "limit");
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "中国知网期刊导航");
         await page.goto("https://navi.cnki.net/knavi/journals/index", { timeout: PAYLOAD.timeout });
@@ -887,13 +1020,14 @@ async function main() {
 
           const afterAuth = await detectCnkiAuthAndCaptcha(page);
           const captchaRequired = afterAuth.captchaRequired;
+          let closedNow = false;
           if (captchaRequired) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
 
           emitResult({
             ok: !captchaRequired && list.length > 0,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace || captchaRequired,
+            spaceKept: !closedNow,
             captchaRequired,
             actionRequired: captchaRequired ? "USER_SOLVE_CAPTCHA" : undefined,
             queryName: PAYLOAD.name,
@@ -904,20 +1038,40 @@ async function main() {
           });
         }
       `,
-      { spaceId, keepSpace, timeout, name: opts.name, limit },
+      { spaceId, keepSpace, allowExternalSpace, timeout, name: opts.name, limit },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "download") {
-    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
-    if (urls.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");
+    const loaded = loadTargetsFromOpts(opts.url, opts["urls-file"], { allowPartial });
+    if (loaded.blocked) {
+      result = {
+        ok: false,
+        upstreamIncomplete: true,
+        upstreamStatus: loaded.upstreamStatus,
+        skippedCount: loaded.skippedCount,
+        actionRequired: "UPSTREAM_INCOMPLETE",
+        error: "上游检索结果不完整或失败，默认拒绝继续下载。如确需处理已取得的部分链接，请传入 --allow-partial。",
+      };
+    } else {
+    const targets = loaded.targets;
+    if (targets.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");
     const format = (opts.format || "pdf").toLowerCase();
     if (!["pdf", "caj"].includes(format)) throw new Error(`不支持的下载格式: ${format}（支持 pdf | caj）`);
     const outDir = opts["out-dir"] ? path.resolve(opts["out-dir"]) : null;
     const outFile = opts.out ? path.resolve(opts.out) : null;
     if (!outDir && !outFile) throw new Error("download 命令需要指定 --out-dir <绝对目录> 或 --out <单文件绝对路径>");
-    if (urls.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录>");
+    if (targets.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录>");
+    if (outFile && targets.length === 1 && !overwrite && fs.existsSync(outFile)) {
+      result = {
+        ok: false,
+        actionRequired: "CONFIRM_OVERWRITE",
+        targetPath: outFile,
+        error: `目标文件已存在，默认拒绝覆盖以防丢失原件：${outFile}。如确需覆盖请显式传入 --overwrite。`,
+      };
+    } else {
     const delay = parseIntOpt(opts.delay, 3000, "delay");
 
-    result = runCnki(
+    result = await runCnki(
       String.raw`
         const fsMod = await import("node:fs/promises");
         const pathMod = await import("node:path");
@@ -925,8 +1079,9 @@ async function main() {
         const downloaded = [];
         let stoppedForAuth = null;
 
-        for (let i = 0; i < PAYLOAD.urls.length; i++) {
-          const u = PAYLOAD.urls[i];
+        for (let i = 0; i < PAYLOAD.targets.length; i++) {
+          const target = PAYLOAD.targets[i];
+          const u = target.url;
           if (i > 0) await page.waitForTimeout(PAYLOAD.delay);
           await page.goto(u, { timeout: PAYLOAD.timeout });
           await waitForDomReady(page, PAYLOAD.timeout);
@@ -944,13 +1099,46 @@ async function main() {
             const pdf = document.querySelector('#pdfDown');
             const caj = document.querySelector('#cajDown');
             const target = fmt === "caj" ? caj : pdf;
-            return { title, hasPdf: !!pdf, hasCaj: !!caj, found: !!target, sel: fmt === "caj" ? "#cajDown" : "#pdfDown" };
+            return { url: location.href, title, hasPdf: !!pdf, hasCaj: !!caj, found: !!target, sel: fmt === "caj" ? "#cajDown" : "#pdfDown" };
           }, PAYLOAD.format);
+
+          const reqFn = (u.match(/[?&](?:filename|FileName)=([^&]+)/i)?.[1] || "").toUpperCase();
+          const gotFn = (String(btnInfo.url || "").match(/[?&](?:filename|FileName)=([^&]+)/i)?.[1] || "").toUpperCase();
+          const expectedTitle = String(target.meta?.title || "").replace(/\s+/g, "");
+          const actualTitle = String(btnInfo.title || "").replace(/\s+/g, "");
+          let identityCheck = "unverified_single_url";
+          let identityMismatch = false;
+          if (!btnInfo.title) {
+            identityCheck = "non_detail_page";
+            identityMismatch = true;
+          } else if (reqFn && gotFn && reqFn !== gotFn) {
+            identityCheck = "filename_mismatch";
+            identityMismatch = true;
+          } else if (expectedTitle && actualTitle && !actualTitle.includes(expectedTitle.slice(0, 12)) && !expectedTitle.includes(actualTitle.slice(0, 12))) {
+            identityCheck = "title_mismatch";
+            identityMismatch = true;
+          } else if (reqFn || expectedTitle) {
+            identityCheck = "verified";
+          }
+
+          if (identityMismatch) {
+            downloaded.push({
+              url: u,
+              actualUrl: btnInfo.url,
+              actualTitle: btnInfo.title,
+              ok: false,
+              identityCheck,
+              identityMismatch: true,
+              error: "页面文献身份核对不通过（" + identityCheck + "），已中止该篇下载防错挂附件。",
+            });
+            continue;
+          }
 
           if (!btnInfo.found) {
             downloaded.push({
               url: u,
               ok: false,
+              identityCheck,
               error: PAYLOAD.format === "pdf" && btnInfo.hasCaj
                 ? "该文献仅提供 CAJ 格式，无 PDF 下载链接"
                 : "详情页未找到下载按钮（可能无权限或非标准文献页）",
@@ -961,7 +1149,6 @@ async function main() {
           }
 
           const dlPromise = page.waitForEvent("download", { timeout: 25000 }).catch(e => ({ __err: e.message }));
-          // 实测：知网详情页存在 2 个 #pdfDown 且带 target="_blank" 并校验 Referer；将可见按钮改为 _self 原生点击可保留 Referer 并同页捕获 download
           await page.evaluate((sel) => {
             const btns = [...document.querySelectorAll(sel)];
             const btn = btns.find(a => a.offsetParent !== null) || btns[0];
@@ -975,7 +1162,6 @@ async function main() {
           if (!dl || dl.__err) {
             await page.waitForTimeout(1500);
             const afterAuth = await detectCnkiAuthAndCaptcha(page);
-            // 检查是否弹出了登录/滑块/机构订购拦截页（可能在新 tab）
             const tabs = await task.tabs();
             const popupNotice = tabs.map(t => t.title + " (" + t.url.slice(0, 80) + ")").join(" | ");
             const needAuth = afterAuth.captchaRequired || afterAuth.onLoginPage || /login|verify|captcha|order/i.test(popupNotice);
@@ -995,61 +1181,110 @@ async function main() {
           }
 
           const suggested = dl.suggestedFilename() || ((btnInfo.title || ("cnki_" + (i + 1))) + "." + PAYLOAD.format);
-          const effectiveDir = PAYLOAD.outDir || pathMod.dirname(PAYLOAD.outFile);
+          const isSingleOut = Boolean(PAYLOAD.outFile && PAYLOAD.targets.length === 1);
+          const effectiveDir = isSingleOut ? pathMod.dirname(PAYLOAD.outFile) : PAYLOAD.outDir;
           const safeName = sanitizeFilenameForCrossPlatform(suggested, effectiveDir, PAYLOAD.format);
-          let savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
-          if (!(PAYLOAD.outFile && PAYLOAD.urls.length === 1)) {
-            savePath = await resolveUniqueSavePath(fsMod, pathMod, savePath);
-          }
-          await fsMod.mkdir(pathMod.dirname(savePath), { recursive: true });
-          await dl.saveAs(savePath);
+          const targetPath = isSingleOut ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          await fsMod.mkdir(effectiveDir, { recursive: true });
+          const tempPath = pathMod.join(effectiveDir, ".lrt_cnki_" + process.pid + "_" + Date.now() + "_" + i + ".tmp");
 
-          const st = await fsMod.stat(savePath);
-          // 关键验真：下载 PDF 时读取前 5 字节确认是 %PDF-，避免把 HTML 登录拦截页误存为损坏 PDF
-          let headerOk = st.size > 0;
-          if (PAYLOAD.format === "pdf" && st.size > 0) {
-            const fh = await fsMod.open(savePath, "r");
-            const buf = Buffer.alloc(5);
-            await fh.read(buf, 0, 5, 0);
-            await fh.close();
-            headerOk = buf.toString("ascii") === "%PDF-";
-            if (!headerOk) {
-              await fsMod.unlink(savePath);
+          try {
+            await dl.saveAs(tempPath);
+            const verify = await verifyDownloadedFile(fsMod, tempPath, PAYLOAD.format);
+            if (!verify.ok) {
+              await fsMod.unlink(tempPath).catch(() => {});
               downloaded.push({
                 url: u,
                 ok: false,
-                error: "下载的文件不是有效 PDF（文件头非 %PDF-，可能为登录/权限拦截页，已自动删除）",
+                identityCheck,
+                format: PAYLOAD.format,
+                suggestedFilename: suggested,
+                ...verify,
               });
               continue;
             }
+            const committed = await commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, {
+              overwrite: PAYLOAD.overwrite,
+              allowAutoRename: !isSingleOut,
+            });
+            if (!committed.ok) {
+              await fsMod.unlink(tempPath).catch(() => {});
+              downloaded.push({
+                url: u,
+                ok: false,
+                actionRequired: "CONFIRM_OVERWRITE",
+                targetPath: committed.targetPath,
+                error: "目标文件已存在，拒绝覆盖原件：" + committed.targetPath,
+              });
+              continue;
+            }
+            downloaded.push({
+              url: u,
+              ok: true,
+              identityCheck,
+              format: PAYLOAD.format,
+              suggestedFilename: suggested,
+              savedPath: committed.savedPath,
+              sizeBytes: verify.sizeBytes,
+              detectedType: verify.detectedType,
+              formatVerified: verify.formatVerified,
+              contentVerified: verify.contentVerified,
+              pdfHeaderVerified: PAYLOAD.format === "pdf" ? verify.formatVerified : undefined,
+            });
+          } catch (saveErr) {
+            await fsMod.unlink(tempPath).catch(() => {});
+            downloaded.push({ url: u, ok: false, error: saveErr?.message || String(saveErr) });
           }
-
-          downloaded.push({
-            url: u,
-            ok: headerOk,
-            format: PAYLOAD.format,
-            suggestedFilename: suggested,
-            savedPath: savePath,
-            sizeBytes: st.size,
-            pdfHeaderVerified: PAYLOAD.format === "pdf" ? headerOk : undefined,
-          });
         }
 
-        if (!stoppedForAuth && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        let closedNow = false;
+        if (!stoppedForAuth) {
+          const fin = await finishActiveTask();
+          closedNow = !!fin.closed;
+        }
         emitResult({
-          ok: !stoppedForAuth && downloaded.every(d => d.ok),
+          ok: !stoppedForAuth && downloaded.length > 0 && downloaded.every(d => d.ok),
           spaceId: task.spaceId,
-          spaceKept: PAYLOAD.keepSpace || !!stoppedForAuth,
+          spaceKept: !closedNow,
+          captchaRequired: !!stoppedForAuth?.captchaRequired,
           actionRequired: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN") : undefined,
           message: stoppedForAuth ? (stoppedForAuth.captchaRequired ? "下载过程中触发知网滑块验证，已移交控制权，请手动完成后继续。" : "知网需要登录或权限验证，已移交控制权。") : undefined,
           downloaded,
           stoppedForAuth,
         });
       `,
-      { spaceId, keepSpace, timeout, urls, format, outDir, outFile, delay },
+      { spaceId, keepSpace, allowExternalSpace, overwrite, timeout, targets, format, outDir, outFile, delay },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
+    if (result && typeof result === "object") {
+      if (loaded.upstreamStatus.upstreamIncomplete) {
+        result.upstreamIncomplete = true;
+        result.upstreamStatus = loaded.upstreamStatus;
+        result.ok = false;
+      }
+      if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
+    }
+    }
+    }
   } else {
     throw new Error(`未知命令: ${cmd}（运行 --help 查看帮助）`);
+  }
+
+  if (guard) {
+    const captchaRequired = !!(result?.captchaRequired || result?.stoppedForAuth?.captchaRequired);
+    guard.release({
+      captchaRequired,
+      reason: result?.message || null,
+    });
+    if (result && typeof result === "object") {
+      result.rateGuard = {
+        throttleWaitedMs: guard.throttleWaitedMs || 0,
+        recentRequests10m: (guard.recentRequests10m || 0) + 1,
+      };
+    }
+  }
+  } finally {
+    if (guard) guard.release();
   }
 
   if (opts.out && cmd !== "download") {

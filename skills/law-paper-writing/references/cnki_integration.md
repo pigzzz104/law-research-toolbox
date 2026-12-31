@@ -48,16 +48,15 @@
 
 ---
 
-## 四、Zotero 双轨联动规范（替代旧硬编码脚本）
+## 四、Zotero 双轨联动规范
 
-1. **轨道一：已配置 `zotero` MCP（推荐）**
-   - **前置检查**：调用任何 `zotero_*` MCP 工具前，先执行 `node "<cnki-dir>/scripts/cnki.mjs" ensure-zotero`，确认 Zotero 正在运行且本地 API 就绪（若未运行将自动后台启动并等待就绪）；
-   - 直接读取 `detail.json` 中每条文献的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 写入目标文库/分类（或用 `source_type="bibtex"` 批量导入 `refs.bib`）；
-   - 若已通过 `cnki.mjs download` 下载验真后的 PDF，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 将 PDF 挂载至对应条目。
+1. **轨道一：已配置 `zotero-mcp-server` MCP**
+   - **分级前置检查**：本地只读仅需运行 `node "<cnki-dir>/scripts/cnki.mjs" ensure-zotero` 确认 `readReady: true`；执行任何本地写入前，必须先执行 `ensure-zotero`，再调用 `zotero_write_capabilities` 核实本地写入模式。需使用 Zotero 10+ 且非未经授权的 `hybrid` 或云端模式，若已触发 60 秒负缓存则等待满 60 秒或重连 MCP 再复查。
+   - **查重与完整性门控**：先按 `item.dedupeQuery` 调用 `zotero_search_items` 并回读比对，确认已有条目时直接复用 `item_key`；缺少作者或关键书目字段的条目不得直接入库。
+   - **写入与验真挂载**：调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 写入；下载的 PDF 或 CAJ 必须通过脚本验真，即 `ok: true` 且 `formatVerified: true`，先用 `zotero_get_item_children` 检查未重复挂载后，再调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")`。涉及未公开材料时须先确认桌面端关闭文件云同步。
    - 安装与配置指引见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。
-2. **轨道二：通用零依赖兜底（未装 Zotero MCP）**
-   - 调用 `cnki.mjs cite --in detail.json --ris refs.ris --bib refs.bib`，生成标准 `.ris` 与 `.bib` 文件；
-   - 用户在 Zotero / EndNote / NoteExpress 中直接导入 `.ris` 即可。
+2. **轨道二：通用零依赖离线兜底**
+   - 调用 `cnki.mjs cite --in detail.json --ris refs.ris --bib refs.bib`，生成标准 `.ris` 与 `.bib` 文件供本地导入。
 
 ---
 

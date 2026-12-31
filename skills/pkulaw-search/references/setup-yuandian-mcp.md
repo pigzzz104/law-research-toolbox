@@ -80,8 +80,10 @@ node "<pkulaw-dir>/scripts/yuandian.mjs" doctor
 | **法律法规关键词检索** | `search --db law --q "..."` | `search-law --mode regulation --name "民法典" --validity 现行有效` | `yuandian_search_laws_and_regulations` |
 | **精准法条 / 语义查法条** | `search --db law` | `search-law --mode article\|semantic --q "..."` | `yuandian_search_legal_articles` / `yuandian_semantic_search_legal_articles` |
 | **法规全文 / 单条历史版本** | `detail --url "<chl>"` | `law-detail --name "中华人民共和国民法典" --article "563" --save-dir "<dir>"` | `yuandian_get_law_or_regulation_detail` / `yuandian_get_legal_article_detail` |
-| **法律引用幻觉核验** | 人工/反查案号 | `hall-detect --in "<草稿路径>"` | `yuandian_hall_detect` |
+| **法律引用幻觉核验** | 人工/反查案号 | `hall-detect --in "<草稿路径>"` | `yuandian_hall_detect` 仅限脱敏结构化引文 |
 
-> **原文链接与归档提示**：
-> - 元典检索列表返回的 `url` 默认需登录查看；调用 `case-detail` / `law-detail` 后会标注 `shareAccess`（`login_free` 免登录分享或 `login_required` 需登录）及 `shareExpiresAt` 到期时间。
-> - 如需长期留档或挂入 Zotero，请给 `case-detail` / `law-detail` 加上 `--save-dir "<绝对目录>"` 导出干净的 `.txt` 原文，再配合 `zoteroPayload` 调用 `zotero_add_item` + `zotero_update_item` + `zotero_attach_file` 入库。
+> **安全外发与归档提示**：
+> - `yuandian.mjs` 默认仅允许向官方 HTTPS 端点 `https://open.chineselaw.com` 发送请求并禁止跨源自动重定向；自定义端点须显式传入 `--allow-custom-endpoint`。
+> - `hall-detect` 对 `--in` 与 `--text` 均默认仅抽提结构化法律引用标识并执行敏感信息扫描，禁止将未脱敏草稿或保密材料直接传给脚本或原生 `yuandian_hall_detect`；外发原文必须先告知目标主机、取得用户授权并同时传入 `--allow-raw-text --confirm-external-send`。
+> - 元典检索列表返回的 `url` 默认需登录查看；调用 `case-detail` / `law-detail` 后会标注 `shareAccess` 与 `shareExpiresAt`。
+> - 如需长期留档或挂入 Zotero，请给 `case-detail` / `law-detail` 加上 `--save-dir "<绝对目录>"` 导出 `.txt` 原文，随后严格按 `setup-zotero-mcp.md` 执行 `ensure-zotero` -> `zotero_write_capabilities` -> 查重 -> `zotero_add_item` -> 回读校验并按需补写 `updateFields`/`conditionalDateFields` -> 再次回读日期无误后再挂载附件；写入受阻时直接保存 `offlineRis` 或 `cslJson`。

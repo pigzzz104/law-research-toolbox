@@ -38,8 +38,8 @@ description: Use when searching Chinese academic papers, law journal articles, o
 
 ## Zotero 联动策略
 
-- **已配置 `zotero` MCP 时**：调用任何 `zotero_*` 工具前，先运行 `node "<skill-dir>/scripts/cnki.mjs" ensure-zotero`（未运行时自动后台启动 Zotero 并等待本地 API 就绪）；随后直接读取 `detail` 返回的 `cslJson` 字段，调用 `zotero_add_item(source=JSON.stringify(item.cslJson), source_type="csl_json", tags=item.keywords, attach_mode="none")` 入库，并用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载已下载 PDF（亦可用 `source_type="bibtex"` 批量导入 `refs.bib`）。
-- **未配置 `zotero` MCP 时**：运行 `cite --in detail.json --ris refs.ris` 导出标准 `.ris` 文件，用户双击即可导入 Zotero / EndNote / NoteExpress。
+- **已配置 `zotero-mcp-server` 时**：本地只读仅需运行 `node "<skill-dir>/scripts/cnki.mjs" ensure-zotero` 确认 `readReady: true`；本地写入须先 `ensure-zotero`，再调用 `zotero_write_capabilities` 核实本地写入模式，禁止未经授权切入 `hybrid` 或云端写入，遇 60 秒负缓存则等待满 60 秒或重连 MCP 复查。写入前先按 `item.dedupeQuery` 查重复用已有 `item_key`，再写入 `cslJson` 并挂载验真通过的 PDF 或 CAJ。
+- **未配置或写入受阻时**：运行 `cite --in detail.json --ris refs.ris` 导出标准 `.ris` 文件供本地导入。
 
 ## 深入参考文档
 

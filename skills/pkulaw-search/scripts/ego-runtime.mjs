@@ -1,17 +1,18 @@
 /**
- * 跨平台 ego-browser (ego lite) 共享运行时底座（零 npm 依赖，Node.js >= 18）。
+ * 跨平台 ego-browser 共享运行时底座，零 npm 依赖，要求 Node.js >= 18。
  *
- * 实证设计要点：
- * - Windows CVE-2024-27980 & Node 24 适配：.exe 直接 shell:false 调用；.cmd/.bat 通过 cmd.exe /d /s /c 严格引号包裹调用，避免含空格路径断裂及 DEP0190 警告。
- * - Windows PATH 兜底探测：自动探测 %USERPROFILE%\.local\share\ego\active_version_dir 等默认安装目录，安装后未重启终端亦可就绪。
- * - Windows PowerShell 编码兼容：智能读取 UTF-8、UTF-8 BOM 及 UTF-16 LE/BE BOM 文件（兼容 PowerShell 5.1 重定向与 Set-Content）。
- * - 纯 ASCII 往返通道：输入脚本与输出 JSON 均将非 ASCII 字符转为 \uXXXX，免疫 Windows CP936/CP437 乱码。
- * - DOM 就绪等待（waitForDomReady）：防止 ego-browser page.goto 在 readyState=loading 且 document.body=null 时提前返回导致脚本崩溃。
- * - 腾讯滑块真实可见性过滤：排除 y=-1000000 / opacity=0 的预加载隐藏容器（PKULaw 与 CNKI 通用）。
- * - 跨平台文件名与 Windows 保留设备名 / MAX_PATH (260 字符) 严格防溢出保护。
+ * 核心能力：
+ * - Windows .exe / .cmd / .bat 安全异步调用与子进程树清理
+ * - 纯 ASCII 往返通道，免疫 Windows 控制台编码乱码
+ * - 跨进程可续期租约锁、串行僵锁回收与限流/验证码双冷却账本
+ * - TaskSpace 按站点归属登记与统一收尾权限保护
+ * - 目标目录临时文件、原子排他提交与分格式下载验真
+ * - Zotero 本地读取态探测、后台静默启动与读写状态分离
+ * - 元典智库零硬编码 Token 发现与 HTTPS 端点白名单校验
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,10 +25,6 @@ export function toAsciiEscaped(str) {
   });
 }
 
-/**
- * 智能读取文本文件：自动识别并剥离 UTF-8 BOM、UTF-16 LE BOM、UTF-16 BE BOM
- * （兼容 Windows PowerShell 5.1 的 `>` 重定向与 `Out-File -Encoding utf8`）。
- */
 export function readTextFileSmart(filePath) {
   const buf = fs.readFileSync(path.resolve(filePath));
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
@@ -114,25 +111,105 @@ export function parseCliArgs(argv, usage, { multiFlags = [], boolFlags = ["keep-
 }
 
 export function loadUrlsFromOpts(urls = [], urlsFile = null) {
-  const list = [...urls];
+  const { targets } = loadTargetsFromOpts(urls, urlsFile, { allowPartial: true });
+  return targets.map((t) => t.url);
+}
+
+export function loadTargetsFromOpts(urls = [], urlsFile = null, { allowPartial = false } = {}) {
+  const map = new Map();
+  let skippedCount = 0;
+  let upstreamStatus = {
+    hasFile: Boolean(urlsFile),
+    upstreamOk: true,
+    upstreamIncomplete: false,
+    reasons: [],
+  };
+
+  for (const u of urls || []) {
+    const s = String(u || "").trim();
+    if (s.startsWith("http")) {
+      if (!map.has(s)) map.set(s, { url: s, meta: null });
+    } else if (s) {
+      skippedCount += 1;
+    }
+  }
+
   if (urlsFile) {
     const raw = readTextFileSmart(urlsFile).trim();
     if (raw.startsWith("[") || raw.startsWith("{")) {
       const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) && parsed && typeof parsed === "object") {
+        if (parsed.ok === false) {
+          upstreamStatus.upstreamOk = false;
+          upstreamStatus.upstreamIncomplete = true;
+          upstreamStatus.reasons.push("upstream_ok_false");
+        }
+        if (parsed.incomplete || parsed.upstreamIncomplete) {
+          upstreamStatus.upstreamIncomplete = true;
+          upstreamStatus.reasons.push("upstream_incomplete");
+        }
+        if (parsed.stoppedForAuth) {
+          upstreamStatus.upstreamIncomplete = true;
+          upstreamStatus.reasons.push("upstream_stopped_for_auth");
+        }
+        if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+          upstreamStatus.upstreamIncomplete = true;
+          upstreamStatus.reasons.push(`upstream_errors_${parsed.errors.length}`);
+        }
+        if (Array.isArray(parsed.failedFilters) && parsed.failedFilters.length > 0) {
+          upstreamStatus.upstreamIncomplete = true;
+          upstreamStatus.reasons.push("upstream_failed_filters");
+        }
+      }
       const arr = Array.isArray(parsed) ? parsed : parsed.rows || parsed.items || parsed.urls || [];
       for (const item of arr) {
-        if (typeof item === "string" && item.startsWith("http")) list.push(item);
-        else if (item?.href) list.push(item.href);
-        else if (item?.url) list.push(item.url);
+        if (typeof item === "string") {
+          const s = item.trim();
+          if (s.startsWith("http")) {
+            if (!map.has(s)) map.set(s, { url: s, meta: null });
+          } else if (s) {
+            skippedCount += 1;
+          }
+          continue;
+        }
+        const href = item?.href || item?.url || "";
+        if (typeof href === "string" && href.startsWith("http")) {
+          const existing = map.get(href);
+          if (!existing) {
+            map.set(href, { url: href, meta: item });
+          } else if (!existing.meta) {
+            existing.meta = item;
+          } else {
+            existing.meta = { ...item, ...existing.meta };
+          }
+        } else {
+          skippedCount += 1;
+        }
       }
     } else {
       for (const line of raw.split(/\r?\n/)) {
         const s = line.trim();
-        if (s.startsWith("http")) list.push(s);
+        if (!s) continue;
+        if (s.startsWith("http")) {
+          if (!map.has(s)) map.set(s, { url: s, meta: null });
+        } else {
+          skippedCount += 1;
+        }
       }
     }
   }
-  return [...new Set(list)];
+
+  if (skippedCount > 0) {
+    upstreamStatus.reasons.push(`skipped_missing_url_${skippedCount}`);
+  }
+
+  const blocked = !allowPartial && upstreamStatus.upstreamIncomplete;
+  return {
+    targets: [...map.values()],
+    skippedCount,
+    upstreamStatus,
+    blocked,
+  };
 }
 
 export function getInstallGuidance(platform = process.platform) {
@@ -141,9 +218,9 @@ export function getInstallGuidance(platform = process.platform) {
       actionRequired: "INSTALL_EGO_LITE",
       url: "https://lite.ego.app/",
       steps: [
-        "1. 访问 https://lite.ego.app/ 下载并运行 Windows 安装包（如遇 SmartScreen 提示，点“更多信息”→“仍要运行”）。",
-        "2. 打开 ego lite 并完成首次 Onboarding（该步骤会将 ego-browser 注册到系统 PATH，默认位于 %USERPROFILE%\\.local\\share\\ego\\active_version_dir）。",
-        "3. 关闭并重新打开终端/IDE 使新的 PATH 生效，然后在 PowerShell 运行 `Get-Command ego-browser` 或在 cmd 运行 `where ego-browser` 确认就绪。",
+        "1. 访问 https://lite.ego.app/ 下载并运行 Windows 安装包；遇 SmartScreen 提示时选择“更多信息”再点“仍要运行”。",
+        "2. 打开 ego lite 并完成首次 Onboarding，将 ego-browser 注册到系统 PATH。",
+        "3. 重开终端或 IDE 刷新 PATH，在 PowerShell 运行 `Get-Command ego-browser` 或在 cmd 运行 `where ego-browser` 确认就绪。",
       ],
     };
   }
@@ -153,8 +230,8 @@ export function getInstallGuidance(platform = process.platform) {
       url: "https://lite.ego.app/",
       steps: [
         "1. 访问 https://lite.ego.app/ 下载并安装 macOS 版 ego lite。",
-        "2. 打开 ego lite 并完成首次 Onboarding（通常将 ego-browser 注册到 ~/.local/bin）。",
-        "3. 如终端仍提示找不到命令，请将 `~/.local/bin` 加入 PATH（`export PATH=\"$HOME/.local/bin:$PATH\"`）后重试。",
+        "2. 打开 ego lite 并完成首次 Onboarding，将 ego-browser 注册到 ~/.local/bin。",
+        "3. 如终端提示找不到命令，请将 `~/.local/bin` 加入 PATH 后重试。",
       ],
     };
   }
@@ -162,7 +239,7 @@ export function getInstallGuidance(platform = process.platform) {
     actionRequired: "UNSUPPORTED_PLATFORM",
     url: "https://lite.ego.app/",
     steps: [
-      `当前平台 (${platform}) 暂无 ego lite 官方安装包，请访问 https://lite.ego.app/ 查看最新平台支持情况。`,
+      `当前平台 (${platform}) 暂无 ego lite 官方安装包，请访问 https://lite.ego.app/ 查看最新支持情况。`,
     ],
   };
 }
@@ -251,6 +328,26 @@ export function resolveEgoBrowserBin() {
   return findCommandOnSystem("ego-browser", fallbacks);
 }
 
+function inspectZoteroMcpPackage(binPath) {
+  if (!binPath) return { packageHint: null, verifiedWritePackage: false };
+  try {
+    const real = fs.realpathSync(binPath);
+    if (/zotero-mcp-server/i.test(real)) {
+      return { packageHint: "zotero-mcp-server", verifiedWritePackage: true };
+    }
+    const head = fs.readFileSync(real, "utf8").slice(0, 600);
+    if (/zotero-mcp-server/i.test(head)) {
+      return { packageHint: "zotero-mcp-server", verifiedWritePackage: true };
+    }
+    if (/zotero_mcp/i.test(head)) {
+      return { packageHint: "zotero_mcp_unknown_dist", verifiedWritePackage: false };
+    }
+  } catch {
+    // ignore
+  }
+  return { packageHint: null, verifiedWritePackage: false };
+}
+
 export function resolveZoteroMcpStatus() {
   const home = os.homedir();
   const zoteroBin = findCommandOnSystem("zotero-mcp", [
@@ -260,16 +357,23 @@ export function resolveZoteroMcpStatus() {
     path.join(home, ".local", "bin", "uvx"),
   ]);
   const desktop = resolveZoteroDesktopApp();
+  const pkgInfo = inspectZoteroMcpPackage(zoteroBin.binPath);
   return {
     optional: true,
+    requiredPackage: "zotero-mcp-server",
+    cliCommand: "zotero-mcp",
     zoteroMcpFound: zoteroBin.found,
     zoteroMcpPath: zoteroBin.binPath,
+    packageHint: pkgInfo.packageHint,
+    verifiedWritePackage: pkgInfo.verifiedWritePackage,
+    writeCapabilityVerified: false,
+    writeCheckRequired: true,
     uvxFound: uvxBin.found,
     zoteroDesktopInstalled: desktop.found,
     zoteroDesktopPath: desktop.appPath,
     recommendation: zoteroBin.found
-      ? "已检测到 zotero-mcp，推荐在 MCP 配置中启用（ZOTERO_LOCAL=true），并确认已在 Zotero 设置 → 高级中手动勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）；调用前运行 `ensure-zotero` 自动确保 Zotero 后台就绪。"
-      : "未检测到 zotero-mcp（可选增强）。未安装时将自动导出标准 .ris/.bib 书目文件；如需一键入库 Zotero，请先在 Zotero 设置 → 高级中手动勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/），再运行 `uv tool install zotero-mcp` 并配置本地 Zotero MCP（首次写入时在 Zotero 弹窗点「始终允许」）。",
+      ? "已检测到 zotero-mcp 命令。请确认安装来源为 PyPI 包 `zotero-mcp-server` 而非只读包 `zotero-mcp`；本地只读需 Zotero 7+ 并开启本地 API，本地写入需 Zotero 10+ 且在调用写工具前先运行 `ensure-zotero`，再调用 `zotero_write_capabilities` 核验本地写入模式。"
+      : "未检测到 zotero-mcp。未安装时可使用离线 .ris/.bib 或法律 CSL JSON 导出；如需写入本地 Zotero，请安装 Zotero 10+，在设置 -> 高级中勾选「允许此计算机上的其他应用程序与 Zotero 通讯」，运行 `uv tool install zotero-mcp-server` 并配置本地 Zotero MCP。",
   };
 }
 
@@ -328,49 +432,89 @@ export async function probeZoteroLocalApi(timeoutMs = 1800) {
     });
     pingStatus = pingRes.status;
     if (pingRes.status !== 200) {
-      return { running: false, localApiEnabled: false, pingStatus, apiStatus };
+      return {
+        running: false,
+        localApiEnabled: false,
+        readReady: false,
+        writeReady: null,
+        writeCheckRequired: true,
+        pingStatus,
+        apiStatus,
+      };
     }
   } catch {
-    return { running: false, localApiEnabled: false, pingStatus, apiStatus };
+    return {
+      running: false,
+      localApiEnabled: false,
+      readReady: false,
+      writeReady: null,
+      writeCheckRequired: true,
+      pingStatus,
+      apiStatus,
+    };
   }
   try {
     const apiRes = await fetch(`${base}/api/users/0/collections?limit=1`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     apiStatus = apiRes.status;
-    return { running: true, localApiEnabled: apiRes.status === 200, pingStatus, apiStatus };
+    const readReady = apiRes.status === 200;
+    return {
+      running: true,
+      localApiEnabled: readReady,
+      readReady,
+      writeReady: null,
+      writeCheckRequired: true,
+      pingStatus,
+      apiStatus,
+    };
   } catch {
-    return { running: true, localApiEnabled: false, pingStatus, apiStatus };
+    return {
+      running: true,
+      localApiEnabled: false,
+      readReady: false,
+      writeReady: null,
+      writeCheckRequired: true,
+      pingStatus,
+      apiStatus,
+    };
   }
 }
 
 export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true } = {}) {
   const desktop = resolveZoteroDesktopApp();
   const initial = await probeZoteroLocalApi(1800);
-  if (initial.running && initial.localApiEnabled) {
+  if (initial.running && initial.readReady) {
     return {
       ok: true,
       alreadyRunning: true,
       running: true,
       launched: false,
       localApiEnabled: true,
+      readReady: true,
+      writeReady: null,
+      writeCheckRequired: true,
+      nextStep: "CALL_ZOTERO_WRITE_CAPABILITIES",
       appPath: desktop.appPath,
       waitedMs: 0,
-      message: "Zotero 已在运行且本地 API 就绪，可直接调用 zotero-mcp。",
+      message: "Zotero 本地读取接口已就绪。仅读取文献或批注时可直接调用只读工具；执行写入前必须先调用 zotero_write_capabilities 核验本地写入模式与授权状态。",
     };
   }
-  if (initial.running && !initial.localApiEnabled) {
+  if (initial.running && !initial.readReady) {
     return {
       ok: false,
       alreadyRunning: true,
       running: true,
       launched: false,
       localApiEnabled: false,
+      readReady: false,
+      writeReady: false,
+      writeCheckRequired: true,
       apiStatus: initial.apiStatus,
       appPath: desktop.appPath,
       waitedMs: 0,
       actionRequired: "ENABLE_ZOTERO_LOCAL_API",
-      message: `Zotero 已在运行，但本地 API 不可访问（HTTP ${initial.apiStatus ?? "ERR"}）。请手动打开 Zotero 设置 → 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）。`,
+      message: `Zotero 已在运行，但本地 API 不可访问（HTTP ${initial.apiStatus ?? "ERR"}）。请打开 Zotero 设置 -> 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」。`,
     };
   }
   if (!autoStart) {
@@ -380,12 +524,15 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
       running: false,
       launched: false,
       localApiEnabled: false,
+      readReady: false,
+      writeReady: false,
+      writeCheckRequired: true,
       appPath: desktop.appPath,
       waitedMs: 0,
       actionRequired: desktop.found ? "START_ZOTERO" : "INSTALL_ZOTERO",
       message: desktop.found
-        ? "Zotero 当前未运行（已指定 --no-start，未自动启动）。"
-        : "未检测到本机安装 Zotero，请先前往 https://www.zotero.org/ 安装 Zotero 7+。",
+        ? "Zotero 当前未运行，因指定 --no-start 未自动启动。"
+        : "未检测到本机安装 Zotero。只读需 Zotero 7+，本地写入需安装 Zotero 10+。",
     };
   }
   if (!desktop.found) {
@@ -395,11 +542,14 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
       running: false,
       launched: false,
       localApiEnabled: false,
+      readReady: false,
+      writeReady: false,
+      writeCheckRequired: true,
       appPath: null,
       waitedMs: 0,
       actionRequired: "INSTALL_ZOTERO",
       downloadUrl: "https://www.zotero.org/",
-      message: "未检测到本机安装 Zotero（可通过环境变量 ZOTERO_APP_PATH 指定路径），请先前往 https://www.zotero.org/ 安装 Zotero 7+。",
+      message: "未检测到本机安装 Zotero，可通过环境变量 ZOTERO_APP_PATH 指定路径；只读需 Zotero 7+，本地写入需 Zotero 10+。",
     };
   }
 
@@ -407,7 +557,6 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
   try {
     let child;
     if (process.platform === "darwin") {
-      // -g: 后台启动不抢前景焦点；-j: 隐藏应用窗口
       child = spawn("open", ["-g", "-j", "-a", desktop.appPath], {
         detached: true,
         stdio: "ignore",
@@ -437,6 +586,9 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
       running: false,
       launched: false,
       localApiEnabled: false,
+      readReady: false,
+      writeReady: false,
+      writeCheckRequired: true,
       appPath: desktop.appPath,
       waitedMs: 0,
       error: err?.message || String(err),
@@ -460,6 +612,9 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
         running: false,
         launched: false,
         localApiEnabled: false,
+        readReady: false,
+        writeReady: false,
+        writeCheckRequired: true,
         appPath: desktop.appPath,
         waitedMs: Date.now() - startTime,
         error: launchError,
@@ -468,21 +623,25 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
       };
     }
     lastProbe = await probeZoteroLocalApi(1500);
-    if (lastProbe.running && lastProbe.localApiEnabled) {
+    if (lastProbe.running && lastProbe.readReady) {
       return {
         ok: true,
         alreadyRunning: false,
         running: true,
         launched: true,
         localApiEnabled: true,
+        readReady: true,
+        writeReady: null,
+        writeCheckRequired: true,
+        nextStep: "CALL_ZOTERO_WRITE_CAPABILITIES",
+        negativeCacheHint: "若启动 Zotero 前已调用过 zotero_write_capabilities 且返回失败，zotero-mcp-server 会缓存失败结果 60 秒；请等待满 60 秒或重连 MCP 后再复查。",
         appPath: desktop.appPath,
         waitedMs: Date.now() - startTime,
-        message: "Zotero 已在后台自动启动，本地 API 已就绪。",
+        message: "Zotero 已在后台启动且本地读取接口就绪。执行写入前请调用 zotero_write_capabilities 确认本地写入模式。",
       };
     }
-    if (lastProbe.running && !lastProbe.localApiEnabled) {
+    if (lastProbe.running && !lastProbe.readReady) {
       if (!firstRunningAt) firstRunningAt = Date.now();
-      // 刚启动时给 local API 留 3 秒初始化宽限期，超时且仍返回 403 则提示开启本地 API
       if (Date.now() - firstRunningAt >= 3000 && lastProbe.apiStatus === 403) {
         return {
           ok: false,
@@ -490,11 +649,14 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
           running: true,
           launched: true,
           localApiEnabled: false,
+          readReady: false,
+          writeReady: false,
+          writeCheckRequired: true,
           apiStatus: lastProbe.apiStatus,
           appPath: desktop.appPath,
           waitedMs: Date.now() - startTime,
           actionRequired: "ENABLE_ZOTERO_LOCAL_API",
-          message: "Zotero 已在后台启动，但本地 API 返回 403。请手动打开 Zotero 设置 → 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」（可用于 http://localhost:23119/api/）。",
+          message: "Zotero 已在后台启动，但本地 API 返回 403。请打开 Zotero 设置 -> 高级，勾选「允许此计算机上的其他应用程序与 Zotero 通讯」。",
         };
       }
     }
@@ -505,14 +667,17 @@ export async function ensureZoteroRunning({ timeoutMs = 25000, autoStart = true 
     alreadyRunning: false,
     running: lastProbe.running,
     launched: true,
-    localApiEnabled: lastProbe.localApiEnabled,
+    localApiEnabled: lastProbe.readReady,
+    readReady: lastProbe.readReady,
+    writeReady: false,
+    writeCheckRequired: true,
     apiStatus: lastProbe.apiStatus,
     appPath: desktop.appPath,
     waitedMs: Date.now() - startTime,
     actionRequired: lastProbe.running ? "ENABLE_ZOTERO_LOCAL_API" : "CHECK_ZOTERO_STARTUP",
     message: lastProbe.running
-      ? "Zotero 已启动但本地 API 在超时前未就绪，请检查 Zotero 7 本地 API 开关。"
-      : `已尝试在后台启动 Zotero（${desktop.appPath}），但 ${Math.round(maxWait / 1000)} 秒内未检测到本地端口 23119 就绪，请确认 Zotero 是否弹出配置框或手动启动。`,
+      ? "Zotero 已启动但本地 API 在超时前未就绪，请检查设置中的本地 API 开关。"
+      : `已尝试后台启动 Zotero（${desktop.appPath}），但 ${Math.round(maxWait / 1000)} 秒内未检测到本地端口 23119 就绪，请确认是否有弹窗或手动启动。`,
   };
 }
 
@@ -522,29 +687,177 @@ function quoteCmdToken(token) {
   return `"${s.replace(/"/g, '""')}"`;
 }
 
-export function execEgoBrowser(binInfo, args, options = {}) {
-  if (binInfo.needsShell && process.platform === "win32") {
-    const comspec = process.env.ComSpec || "cmd.exe";
-    const cmdLine = [quoteCmdToken(binInfo.binPath), ...args.map(quoteCmdToken)].join(" ");
-    return spawnSync(comspec, ["/d", "/s", "/c", `"${cmdLine}"`], {
-      encoding: "utf8",
-      maxBuffer: 20 * 1024 * 1024,
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-      shell: false,
-      ...options,
-    });
+const activeChildProcesses = new Set();
+
+function terminateChildTree(child) {
+  if (!child || !child.pid) return;
+  const pid = child.pid;
+  try {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/pid", String(pid), "/t", "/f"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } else {
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      setTimeout(() => {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }, 600).unref();
+    }
+  } catch {
+    // ignore
   }
-  return spawnSync(binInfo.binPath, args, {
-    encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024,
-    windowsHide: true,
-    shell: false,
-    ...options,
+}
+
+export function terminateAllActiveChildren() {
+  for (const child of [...activeChildProcesses]) {
+    terminateChildTree(child);
+  }
+}
+
+export function execEgoBrowser(binInfo, args, options = {}) {
+  const timeoutMs = Number(options.timeout) || 0;
+  const maxBuffer = Number(options.maxBuffer) || 20 * 1024 * 1024;
+  const input = options.input;
+  const onSpawn = typeof options.onSpawn === "function" ? options.onSpawn : null;
+
+  return new Promise((resolve) => {
+    let child;
+    const isWinCmd = binInfo.needsShell && process.platform === "win32";
+    const spawnOpts = {
+      windowsHide: true,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    };
+
+    try {
+      if (isWinCmd) {
+        const comspec = process.env.ComSpec || "cmd.exe";
+        const cmdLine = [quoteCmdToken(binInfo.binPath), ...args.map(quoteCmdToken)].join(" ");
+        child = spawn(comspec, ["/d", "/s", "/c", `"${cmdLine}"`], {
+          ...spawnOpts,
+          windowsVerbatimArguments: true,
+        });
+      } else {
+        child = spawn(binInfo.binPath, args, spawnOpts);
+      }
+    } catch (error) {
+      resolve({ status: null, stdout: "", stderr: "", error });
+      return;
+    }
+
+    activeChildProcesses.add(child);
+    if (onSpawn && child.pid) {
+      try {
+        onSpawn(child.pid);
+      } catch {
+        // ignore
+      }
+    }
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let overflowError = null;
+    let timedOut = false;
+    let settled = false;
+    let timer = null;
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      activeChildProcesses.delete(child);
+      if (onSpawn) {
+        try {
+          onSpawn(null);
+        } catch {
+          // ignore
+        }
+      }
+      resolve(payload);
+    };
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateChildTree(child);
+      }, timeoutMs);
+      timer.unref();
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) {
+        overflowError = new Error(`ego-browser stdout 超过缓冲上限 (${maxBuffer} 字节)`);
+        terminateChildTree(child);
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stderrBytes += buf.length;
+      if (stderrBytes > maxBuffer) {
+        overflowError = new Error(`ego-browser stderr 超过缓冲上限 (${maxBuffer} 字节)`);
+        terminateChildTree(child);
+        return;
+      }
+      stderrChunks.push(buf);
+    });
+
+    child.on("error", (error) => {
+      finish({
+        status: null,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        error,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      const error = overflowError || (timedOut ? Object.assign(new Error(`ego-browser 执行超时 (${timeoutMs}ms)`), { code: "ETIMEDOUT" }) : null);
+      finish({
+        status: code,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        error,
+      });
+    });
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      if (input !== undefined && input !== null) {
+        child.stdin.end(String(input), "utf8");
+      } else {
+        child.stdin.end();
+      }
+    }
   });
 }
 
-export function runDoctor(label = "law-research-toolbox") {
+export async function runDoctor(label = "law-research-toolbox") {
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= 18;
   const platform = process.platform;
@@ -568,12 +881,12 @@ export function runDoctor(label = "law-research-toolbox") {
     };
   }
 
-  const verProc = execEgoBrowser(binInfo, ["--version"], { timeout: 10000 });
+  const verProc = await execEgoBrowser(binInfo, ["--version"], { timeout: 10000 });
   const versionText = ((verProc.stdout || "") + " " + (verProc.stderr || "")).trim() || null;
 
   const probeScript =
     'console.log("__EGO_PROBE__" + JSON.stringify({ ready: true, text: "\\u6cd5\\u5b66\\u68c0\\u7d22" }));';
-  const rtProc = execEgoBrowser(binInfo, ["nodejs"], { input: probeScript, timeout: 15000 });
+  const rtProc = await execEgoBrowser(binInfo, ["nodejs"], { input: probeScript, timeout: 15000 });
   const combined = (rtProc.stdout || "") + "\n" + (rtProc.stderr || "");
   const mIdx = combined.lastIndexOf("__EGO_PROBE__");
   let runtimeOk = false;
@@ -627,16 +940,337 @@ export function runDoctor(label = "law-research-toolbox") {
   };
 }
 
-/**
- * 在 ego-browser nodejs 进程中执行浏览器脚本，自动注入通用 helpers：
- * - PAYLOAD, MARKER, emitResult(obj)
- * - openSpace(spaceId, defaultName)
- * - waitForDomReady(page, timeoutMs)
- * - detectVisibleCaptcha(page)
- * - sanitizeFilenameForCrossPlatform(rawName, targetDir, fallbackExt)
- * - resolveUniqueSavePath(fsMod, pathMod, targetPath)
- */
-export function runEgoScript(jsBody, payload, { extraHelpers = "" } = {}) {
+// ============================================================
+// TaskSpace 按站点归属登记表
+// ============================================================
+
+const RATE_GUARD_DIR = path.join(os.tmpdir(), "law-research-toolbox-guards");
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+const LOCK_HEARTBEAT_INTERVAL_MS = 25 * 1000;
+const LOCK_STALE_HEARTBEAT_MS = 300 * 1000;
+
+function safeSiteKey(site) {
+  return String(site || "default").replace(/[^a-z0-9_-]/gi, "_");
+}
+
+function withShortFileLockSync(lockPath, fn, maxWaitMs = 4000) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const start = Date.now();
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeFileSync(fd, token, "utf8");
+      fs.closeSync(fd);
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 15000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() - start > maxWaitMs) {
+        throw new Error(`等待内部状态锁超时: ${path.basename(lockPath)}`);
+      }
+      const pauseUntil = Date.now() + 30;
+      while (Date.now() < pauseUntil) {
+        // brief spin for short metadata lock
+      }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, "utf8") === token) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function getOwnedSpacesPath(site) {
+  const key = safeSiteKey(site);
+  return {
+    filePath: path.join(RATE_GUARD_DIR, `owned-spaces-${key}.json`),
+    lockPath: path.join(RATE_GUARD_DIR, `owned-spaces-${key}.lock`),
+  };
+}
+
+export function listOwnedSpaces(site = "default") {
+  const { filePath } = getOwnedSpacesPath(site);
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return Object.keys(parsed || {})
+      .map((k) => Number(k))
+      .filter((n) => Number.isFinite(n));
+  } catch {
+    return [];
+  }
+}
+
+export function registerOwnedSpace(site = "default", spaceId) {
+  const sid = Number(spaceId);
+  if (!Number.isFinite(sid)) return;
+  const { filePath, lockPath } = getOwnedSpacesPath(site);
+  withShortFileLockSync(lockPath, () => {
+    let data = {};
+    try {
+      if (fs.existsSync(filePath)) data = JSON.parse(fs.readFileSync(filePath, "utf8")) || {};
+    } catch {
+      data = {};
+    }
+    data[String(sid)] = { spaceId: sid, site: safeSiteKey(site), pid: process.pid, registeredAt: Date.now() };
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  });
+}
+
+export function unregisterOwnedSpace(site = "default", spaceId) {
+  const sid = Number(spaceId);
+  if (!Number.isFinite(sid)) return;
+  const { filePath, lockPath } = getOwnedSpacesPath(site);
+  withShortFileLockSync(lockPath, () => {
+    let data = {};
+    try {
+      if (fs.existsSync(filePath)) data = JSON.parse(fs.readFileSync(filePath, "utf8")) || {};
+    } catch {
+      data = {};
+    }
+    if (!(String(sid) in data)) return;
+    delete data[String(sid)];
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  });
+}
+
+// ============================================================
+// 分格式下载验真与原子提交，Node 与浏览器侧共用一套实现
+// ============================================================
+
+const DOWNLOAD_VERIFY_HELPER_SRC = String.raw`
+function decodeTextBufferSmart(buf) {
+  if (!buf || buf.length === 0) return "";
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString("utf16le");
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString("utf8");
+  }
+  return buf.toString("utf8");
+}
+
+function detectInterceptText(text) {
+  const sample = String(text || "");
+  if (!sample.trim()) return "文件内容为空";
+  const lower = sample.toLowerCase();
+  const isHtmlDoc = /<!doctype\s+html|<html[\s>]/i.test(sample.slice(0, 4096));
+  const loginOrGateRe = /(用户登录|机构登录|请先登录|请登录后|账号登录|扫码登录|安全验证|人机验证|滑动拼图|无下载权限|暂无下载权限|购买全文|订购该库|访问过于频繁|操作过于频繁|请求过于频繁|今日.{0,8}(上限|次数)|403\s+forbidden|404\s+not\s+found|502\s+bad\s+gateway|429\s+too\s+many\s+requests|too\s+many\s+requests)/i;
+  const match = sample.match(loginOrGateRe);
+  if (match) {
+    if (isHtmlDoc || sample.length < 4000) {
+      return "疑似登录/权限/错误拦截响应：" + match[0];
+    }
+    if (/<title[^>]*>[^<]*(登录|验证|错误|403|404|429|502|受限|提示)[^<]*<\/title>/i.test(sample.slice(0, 8192))) {
+      return "页面标题显示为登录/错误拦截页";
+    }
+  }
+  if (isHtmlDoc && /<form[^>]*(login|passport|verify|captcha)/i.test(lower)) {
+    return "包含登录或验证表单";
+  }
+  return null;
+}
+
+async function verifyDownloadedFile(fsMod, filePath, format) {
+  const fmt = String(format || "").toLowerCase();
+  const st = await fsMod.stat(filePath);
+  if (!st.isFile() || st.size <= 0) {
+    return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "empty", error: "下载文件为空（0 字节）" };
+  }
+  const buf = await fsMod.readFile(filePath);
+  const headAscii = buf.subarray(0, Math.min(buf.length, 32)).toString("ascii");
+  const isPdf = buf.length >= 5 && buf.subarray(0, 5).toString("ascii") === "%PDF-";
+  const isOle2 = buf.length >= 8 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+  const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+  const isRtf = /^\s*\{\\rtf/i.test(headAscii);
+
+  if (fmt === "pdf") {
+    if (!isPdf || st.size < 100) {
+      const txt = decodeTextBufferSmart(buf.subarray(0, Math.min(buf.length, 8192)));
+      const why = detectInterceptText(txt) || "文件头非 %PDF- 或文件过小";
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "invalid_pdf", error: "PDF 验真失败：" + why };
+    }
+    return { ok: true, formatVerified: true, contentVerified: false, sizeBytes: st.size, detectedType: "pdf" };
+  }
+
+  if (fmt === "caj") {
+    const headText = decodeTextBufferSmart(buf.subarray(0, Math.min(buf.length, 8192))).trimStart();
+    if (/^(<!doctype\s+html|<html[\s>]|<\?xml|\{\s*"(code|status|error|msg|message)")/i.test(headText)) {
+      const why = detectInterceptText(headText) || "返回为 HTML/JSON 文本而非 CAJ 文档";
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "html_or_json", error: "CAJ 验真失败：" + why };
+    }
+    const isCajMagic = /^(CAJ|HN|KDH|PDF|%PDF-)/i.test(headAscii) || isZip || isOle2 || buf.subarray(0, 64).some((b) => b === 0);
+    if (!isCajMagic || st.size < 128) {
+      const why = detectInterceptText(headText) || "不符合 CAJ 二进制文档特征";
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "unknown_caj", error: "CAJ 验真失败：" + why };
+    }
+    return { ok: true, formatVerified: true, contentVerified: false, sizeBytes: st.size, detectedType: "caj" };
+  }
+
+  if (fmt === "word" || fmt === "wps" || fmt === "pure") {
+    if (isZip) {
+      const rawLatin = buf.toString("latin1");
+      const hasOfficeEntry = rawLatin.includes("[Content_Types].xml") || rawLatin.includes("word/document.xml");
+      if (!hasOfficeEntry) {
+        return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "generic_zip", error: "ZIP 容器缺少 Word 文档结构标记" };
+      }
+      return { ok: true, formatVerified: true, contentVerified: false, sizeBytes: st.size, detectedType: "docx" };
+    }
+    if (isOle2) {
+      return { ok: true, formatVerified: true, contentVerified: false, sizeBytes: st.size, detectedType: "ole2_doc" };
+    }
+    if (isRtf) {
+      return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "rtf" };
+    }
+    const fullText = decodeTextBufferSmart(buf);
+    const intercept = detectInterceptText(fullText);
+    if (intercept) {
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "intercept_page", error: "文档验真失败：" + intercept };
+    }
+    const isMhtmlOrHtml = /MIME-Version:|Content-Type:\s*multipart\/related|<!doctype\s+html|<html[\s>]|<w:WordDocument/i.test(fullText.slice(0, 4096));
+    if (isMhtmlOrHtml) {
+      return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "html_or_mhtml_doc" };
+    }
+    if (fmt === "pure" && fullText.trim().length > 0) {
+      return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "pure_text" };
+    }
+    return { ok: true, formatVerified: false, contentVerified: false, manualCheckRequired: true, sizeBytes: st.size, detectedType: "unrecognized_text_doc" };
+  }
+
+  if (fmt === "txt") {
+    const fullText = decodeTextBufferSmart(buf);
+    if (/^\s*(<!doctype\s+html|<html[\s>])/i.test(fullText)) {
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "html_in_txt", error: "TXT 验真失败：返回内容为 HTML 网页" };
+    }
+    const intercept = detectInterceptText(fullText);
+    if (intercept) {
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "intercept_txt", error: "TXT 验真失败：" + intercept };
+    }
+    return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "txt" };
+  }
+
+  if (fmt === "html") {
+    const fullText = decodeTextBufferSmart(buf);
+    const intercept = detectInterceptText(fullText);
+    if (intercept) {
+      return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "intercept_html", error: "HTML 验真失败：" + intercept };
+    }
+    return { ok: true, formatVerified: true, contentVerified: true, sizeBytes: st.size, detectedType: "html" };
+  }
+
+  return { ok: false, formatVerified: false, contentVerified: false, sizeBytes: st.size, detectedType: "unsupported", error: "不支持验真的文件格式: " + fmt };
+}
+
+async function commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, { overwrite = false, allowAutoRename = false } = {}) {
+  const dir = pathMod.dirname(targetPath);
+  const ext = pathMod.extname(targetPath);
+  const base = pathMod.basename(targetPath, ext);
+  await fsMod.mkdir(dir, { recursive: true });
+
+  if (overwrite) {
+    await fsMod.rename(tempPath, targetPath);
+    return { ok: true, savedPath: targetPath };
+  }
+
+  const maxTries = allowAutoRename ? 999 : 1;
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    let candidate = targetPath;
+    if (attempt > 0) {
+      const suffix = "_" + (attempt + 1);
+      const maxBase = Math.max(4, 248 - dir.length - 1 - ext.length - suffix.length);
+      candidate = pathMod.join(dir, base.slice(0, maxBase).replace(/[. ]+$/g, "") + suffix + ext);
+    }
+    try {
+      await fsMod.link(tempPath, candidate);
+      await fsMod.unlink(tempPath).catch(() => {});
+      return { ok: true, savedPath: candidate };
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        if (!allowAutoRename) {
+          return { ok: false, exists: true, targetPath: candidate };
+        }
+        continue;
+      }
+      if (["EXDEV", "EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(err?.code)) {
+        try {
+          const fh = await fsMod.open(candidate, "wx");
+          try {
+            const data = await fsMod.readFile(tempPath);
+            await fh.writeFile(data);
+          } finally {
+            await fh.close();
+          }
+          await fsMod.unlink(tempPath).catch(() => {});
+          return { ok: true, savedPath: candidate };
+        } catch (wxErr) {
+          if (wxErr?.code === "EEXIST") {
+            if (!allowAutoRename) {
+              return { ok: false, exists: true, targetPath: candidate };
+            }
+            continue;
+          }
+          throw wxErr;
+        }
+      }
+      throw err;
+    }
+  }
+  throw new Error("无法为下载文件分配唯一保存路径");
+}
+`;
+
+const nodeVerifyExports = new Function(`${DOWNLOAD_VERIFY_HELPER_SRC}\nreturn { verifyDownloadedFile, commitTempFileAtomically };`)();
+export const verifyDownloadedFileNode = nodeVerifyExports.verifyDownloadedFile;
+export const commitTempFileAtomicallyNode = nodeVerifyExports.commitTempFileAtomically;
+
+// ============================================================
+// ego-browser 异步脚本执行器
+// ============================================================
+
+export async function runEgoScript(
+  jsBody,
+  payload,
+  { extraHelpers = "", site = "default", timeoutMs = 0, onChildSpawn = null } = {},
+) {
   const binInfo = resolveEgoBrowserBin();
   if (!binInfo.found) {
     const guide = getInstallGuidance(process.platform);
@@ -650,32 +1284,96 @@ export function runEgoScript(jsBody, payload, { extraHelpers = "" } = {}) {
     };
   }
 
+  const ownedSpaceIds = listOwnedSpaces(site);
+  const fullPayload = {
+    ...payload,
+    __site: safeSiteKey(site),
+    __ownedSpaceIds: ownedSpaceIds,
+    __allowExternalSpace: Boolean(payload?.allowExternalSpace),
+  };
+
   const wrappedRaw = String.raw`
-const PAYLOAD = ${JSON.stringify(payload)};
+const PAYLOAD = ${JSON.stringify(fullPayload)};
 const MARKER = ${JSON.stringify(RESULT_MARKER)};
 let __activeTask = null;
+let __activeTaskOwned = false;
+let __createdSpaceId = null;
+let __closedSpaceId = null;
+
+class SpaceAccessError extends Error {
+  constructor(actionRequired, message, extra = {}) {
+    super(message);
+    this.name = "SpaceAccessError";
+    this.actionRequired = actionRequired;
+    this.extra = extra;
+  }
+}
 
 function emitResult(obj) {
-  const asciiJson = JSON.stringify(obj).replace(/[\u0080-\uffff]/g, (ch) =>
+  const enriched = {
+    ...obj,
+    __runtimeMeta: {
+      createdSpaceId: __createdSpaceId,
+      closedSpaceId: __closedSpaceId,
+      activeTaskOwned: __activeTaskOwned,
+    },
+  };
+  const asciiJson = JSON.stringify(enriched).replace(/[\u0080-\uffff]/g, (ch) =>
     "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
   );
   console.log(MARKER + asciiJson);
 }
 
-async function openSpace(spaceId, name) {
-  const entry = spaceId === null || spaceId === undefined
-    ? undefined
-    : (await listTaskSpaces()).find((s) => s.id === Number(spaceId));
-  let task;
-  if (!entry) {
-    task = await taskSpace(name || "法学检索任务");
-  } else if (entry.ownership === "user") {
-    task = await claimTaskSpace(Number(spaceId));
-  } else if (entry.ownership === "agentDelegatedToUser") {
-    task = await takeOverTaskSpace(Number(spaceId));
-  } else {
-    task = await taskSpace(Number(spaceId));
+async function finishActiveTask({ forceKeep = false } = {}) {
+  if (!__activeTask) return { closed: false };
+  if (forceKeep || PAYLOAD.keepSpace || !__activeTaskOwned) {
+    return { closed: false, kept: true, owned: __activeTaskOwned };
   }
+  const sid = __activeTask.spaceId;
+  await __activeTask.finish({ keep: [] });
+  __closedSpaceId = sid;
+  __activeTask = null;
+  return { closed: true, kept: false, owned: true, spaceId: sid };
+}
+
+async function openSpace(spaceId, name) {
+  const ownedSet = new Set((PAYLOAD.__ownedSpaceIds || []).map(Number));
+  let task;
+  let createdNew = false;
+
+  if (spaceId === null || spaceId === undefined) {
+    task = await taskSpace(name || "法学检索任务");
+    __activeTaskOwned = true;
+    __createdSpaceId = task.spaceId;
+    createdNew = true;
+  } else {
+    const sid = Number(spaceId);
+    const entry = (await listTaskSpaces()).find((s) => s.id === sid);
+    if (!entry) {
+      throw new SpaceAccessError(
+        "SPACE_NOT_FOUND",
+        "指定的 TaskSpace (" + sid + ") 不存在或已关闭，已停止执行以防止会话断裂。请重新执行 login-check 获取有效 spaceId。",
+        { spaceId: sid }
+      );
+    }
+    const isOwned = ownedSet.has(sid);
+    if (!isOwned && !PAYLOAD.__allowExternalSpace) {
+      throw new SpaceAccessError(
+        "REFUSE_UNOWNED_SPACE",
+        "拒绝接管非本工具站点登记的 TaskSpace (" + sid + ", ownership=" + entry.ownership + ")。如需显式复用外部空间，请传入 --allow-external-space。",
+        { spaceId: sid, ownership: entry.ownership }
+      );
+    }
+    if (entry.ownership === "user") {
+      task = await claimTaskSpace(sid);
+    } else if (entry.ownership === "agentDelegatedToUser") {
+      task = await takeOverTaskSpace(sid);
+    } else {
+      task = await taskSpace(sid);
+    }
+    __activeTaskOwned = isOwned;
+  }
+
   __activeTask = task;
   const managed = await task.pages();
   let page;
@@ -689,7 +1387,7 @@ async function openSpace(spaceId, name) {
       page = await task.newPage();
     }
   }
-  return { task, page, createdNew: !entry };
+  return { task, page, createdNew, owned: __activeTaskOwned };
 }
 
 async function waitForDomReady(page, timeoutMs = 15000) {
@@ -721,7 +1419,6 @@ async function humanType(page, selector, text) {
   await humanWait(page, 120, 260);
   await page.fill(selector, "").catch(() => {});
   await humanWait(page, 90, 200);
-  // 模拟真实人手节奏分段输入（ego-browser 原生 keyboard.insertText 完美支持中文）
   const step = value.length > 18 ? 3 : value.length > 8 ? 2 : 1;
   let typedOk = true;
   try {
@@ -818,45 +1515,41 @@ function sanitizeFilenameForCrossPlatform(rawName, targetDir, fallbackExt) {
   return stem + ext;
 }
 
-async function resolveUniqueSavePath(fsMod, pathMod, targetPath) {
-  let candidate = targetPath;
-  const dir = pathMod.dirname(targetPath);
-  const ext = pathMod.extname(targetPath);
-  const base = pathMod.basename(targetPath, ext);
-  for (let n = 2; n < 1000; n++) {
-    try {
-      await fsMod.access(candidate);
-      const suffix = "_" + n;
-      const maxBase = Math.max(4, 248 - dir.length - 1 - ext.length - suffix.length);
-      candidate = pathMod.join(dir, base.slice(0, maxBase).replace(/[. ]+$/g, "") + suffix + ext);
-    } catch {
-      return candidate;
-    }
-  }
-  return candidate;
-}
+${DOWNLOAD_VERIFY_HELPER_SRC}
 
 ${extraHelpers}
 
 try {
 ${jsBody}
 } catch (err) {
-  if (__activeTask && !PAYLOAD.keepSpace) {
-    try { await __activeTask.finish({ keep: [] }); } catch {}
+  if (err && err.name === "SpaceAccessError") {
+    emitResult({
+      ok: false,
+      actionRequired: err.actionRequired,
+      ...(err.extra || {}),
+      error: err.message,
+    });
+    process.exitCode = 1;
+  } else {
+    try { await finishActiveTask(); } catch {}
+    emitResult({
+      ok: false,
+      spaceId: __activeTask?.spaceId,
+      spaceKept: !!(__activeTask && (PAYLOAD.keepSpace || !__activeTaskOwned)),
+      error: err?.message || String(err),
+      stack: err?.stack,
+    });
+    process.exitCode = 1;
   }
-  emitResult({
-    ok: false,
-    spaceId: __activeTask?.spaceId,
-    spaceKept: !!(PAYLOAD.keepSpace && __activeTask),
-    error: err?.message || String(err),
-    stack: err?.stack,
-  });
-  process.exitCode = 1;
 }
 `;
 
   const wrapped = toAsciiEscaped(wrappedRaw);
-  const proc = execEgoBrowser(binInfo, ["nodejs"], { input: wrapped });
+  const proc = await execEgoBrowser(binInfo, ["nodejs"], {
+    input: wrapped,
+    timeout: timeoutMs,
+    onSpawn: onChildSpawn,
+  });
 
   if (proc.error) {
     return {
@@ -873,7 +1566,16 @@ ${jsBody}
   if (markerIdx !== -1) {
     const jsonLine = combined.slice(markerIdx + RESULT_MARKER.length).split(/\r?\n/)[0].trim();
     try {
-      return JSON.parse(jsonLine);
+      const parsed = JSON.parse(jsonLine);
+      const meta = parsed.__runtimeMeta;
+      delete parsed.__runtimeMeta;
+      if (meta?.createdSpaceId !== null && meta?.createdSpaceId !== undefined) {
+        registerOwnedSpace(site, meta.createdSpaceId);
+      }
+      if (meta?.closedSpaceId !== null && meta?.closedSpaceId !== undefined) {
+        unregisterOwnedSpace(site, meta.closedSpaceId);
+      }
+      return parsed;
     } catch (e) {
       return {
         ok: false,
@@ -890,11 +1592,23 @@ ${jsBody}
   };
 }
 
-export function closeTaskSpaceById(spaceId) {
+export async function closeTaskSpaceById(spaceId, { site = "default", allowExternalSpace = false } = {}) {
   if (spaceId === null || spaceId === undefined) {
     throw new Error("close 命令需要传入 --space-id <N>");
   }
-  return runEgoScript(
+  const sid = Number(spaceId);
+  const owned = listOwnedSpaces(site).includes(sid);
+  if (!owned && !allowExternalSpace) {
+    return {
+      ok: false,
+      closed: false,
+      spaceId: sid,
+      actionRequired: "REFUSE_UNOWNED_SPACE",
+      error: `拒绝关闭非本站点 (${safeSiteKey(site)}) 登记的 TaskSpace (${sid})。如确需关闭外部空间，请传入 --allow-external-space。`,
+    };
+  }
+
+  const res = await runEgoScript(
     String.raw`
       const entry = (await listTaskSpaces()).find(s => s.id === PAYLOAD.spaceId);
       if (!entry) {
@@ -906,89 +1620,197 @@ export function closeTaskSpaceById(spaceId) {
             ? await takeOverTaskSpace(PAYLOAD.spaceId)
             : await taskSpace(PAYLOAD.spaceId);
         await task.finish({ keep: [] });
+        __closedSpaceId = PAYLOAD.spaceId;
         emitResult({ ok: true, closed: true, spaceId: PAYLOAD.spaceId });
       }
     `,
-    { spaceId: Number(spaceId) },
+    { spaceId: sid, allowExternalSpace },
+    { site },
   );
+  if (res?.ok && owned) {
+    unregisterOwnedSpace(site, sid);
+  }
+  return res;
 }
 
 // ============================================================
-// 跨进程单并发互斥锁 + 节流账本 & 风控冷却守卫（防高频限流）
+// 跨进程租约锁、串行僵锁回收与限流/验证码双冷却账本
 // ============================================================
 
-const RATE_GUARD_DIR = path.join(os.tmpdir(), "law-research-toolbox-guards");
-const TEN_MINUTES_MS = 10 * 60 * 1000;
-
 function getGuardPaths(site) {
-  const safeSite = String(site || "default").replace(/[^a-z0-9_-]/gi, "_");
+  const key = safeSiteKey(site);
   return {
-    lockPath: path.join(RATE_GUARD_DIR, `${safeSite}.lock`),
-    statePath: path.join(RATE_GUARD_DIR, `${safeSite}.state.json`),
+    lockPath: path.join(RATE_GUARD_DIR, `${key}.lock`),
+    reclaimLockPath: path.join(RATE_GUARD_DIR, `${key}.reclaim.lock`),
+    statePath: path.join(RATE_GUARD_DIR, `${key}.state.json`),
+    stateLockPath: path.join(RATE_GUARD_DIR, `${key}.state.lock`),
   };
 }
 
-function readGuardState(statePath) {
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
   try {
-    if (!fs.existsSync(statePath)) return { history: [], lastFinishedAt: 0, cooldownUntil: 0, cooldownReason: null };
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readLockJson(lockPath) {
+  try {
+    if (!fs.existsSync(lockPath)) return null;
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const st = fs.statSync(lockPath);
+    return { ...parsed, mtimeMs: st.mtimeMs };
+  } catch {
+    try {
+      const st = fs.statSync(lockPath);
+      return { legacy: true, lockId: null, pid: null, childPid: null, heartbeatAt: st.mtimeMs, mtimeMs: st.mtimeMs };
+    } catch {
+      return null;
+    }
+  }
+}
+
+function inspectSiteLock(site) {
+  const { lockPath } = getGuardPaths(site);
+  const info = readLockJson(lockPath);
+  if (!info) return { locked: false, stale: false, info: null };
+  const now = Date.now();
+  const lastBeat = Number(info.heartbeatAt) || Number(info.acquiredAt) || Number(info.mtimeMs) || 0;
+  const beatExpired = now - lastBeat > LOCK_STALE_HEARTBEAT_MS;
+  const sameHost = !info.hostname || info.hostname === os.hostname();
+
+  if (info.legacy) {
+    const stale = now - info.mtimeMs > 240000;
+    return { locked: !stale, stale, info };
+  }
+
+  if (sameHost) {
+    const parentAlive = isPidAlive(info.pid);
+    const childAlive = info.childPid ? isPidAlive(info.childPid) : false;
+    if (parentAlive || childAlive) {
+      return { locked: true, stale: false, info, parentAlive, childAlive };
+    }
+    return { locked: false, stale: true, info, parentAlive: false, childAlive: false };
+  }
+
+  return { locked: !beatExpired, stale: beatExpired, info };
+}
+
+function readGuardStateUnlocked(statePath) {
+  const empty = {
+    history: [],
+    lastFinishedAt: 0,
+    rateLimitCooldownUntil: 0,
+    rateLimitReason: null,
+    captchaCooldownUntil: 0,
+    captchaReason: null,
+  };
+  try {
+    if (!fs.existsSync(statePath)) return empty;
     const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
     const now = Date.now();
     const history = Array.isArray(parsed.history) ? parsed.history.filter((ts) => now - ts <= TEN_MINUTES_MS) : [];
+    const legacyUntil = Number(parsed.cooldownUntil) || 0;
+    const rateLimitCooldownUntil = Math.max(Number(parsed.rateLimitCooldownUntil) || 0, legacyUntil);
+    const rateLimitReason = parsed.rateLimitReason || (legacyUntil > 0 ? parsed.cooldownReason || null : null);
     return {
       history,
       lastFinishedAt: Number(parsed.lastFinishedAt) || 0,
-      cooldownUntil: Number(parsed.cooldownUntil) || 0,
-      cooldownReason: parsed.cooldownReason || null,
+      rateLimitCooldownUntil,
+      rateLimitReason,
+      captchaCooldownUntil: Number(parsed.captchaCooldownUntil) || 0,
+      captchaReason: parsed.captchaReason || null,
     };
   } catch {
-    return { history: [], lastFinishedAt: 0, cooldownUntil: 0, cooldownReason: null };
+    return empty;
   }
 }
 
-function writeGuardState(statePath, state) {
+function updateGuardStateSafe(site, mutator) {
   fs.mkdirSync(RATE_GUARD_DIR, { recursive: true });
-  const tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
-  try {
-    fs.renameSync(tmpPath, statePath);
-  } catch {
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
-    try { fs.unlinkSync(tmpPath); } catch {}
-  }
+  const { statePath, stateLockPath } = getGuardPaths(site);
+  return withShortFileLockSync(stateLockPath, () => {
+    const cur = readGuardStateUnlocked(statePath);
+    const next = mutator(cur) || cur;
+    const tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
+    try {
+      fs.renameSync(tmpPath, statePath);
+    } catch {
+      fs.writeFileSync(statePath, JSON.stringify(next, null, 2), "utf8");
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+    return next;
+  });
 }
 
 export function getRateGuardStatus(site = "pkulaw") {
-  const { statePath, lockPath } = getGuardPaths(site);
-  const state = readGuardState(statePath);
+  const { statePath } = getGuardPaths(site);
+  const state = readGuardStateUnlocked(statePath);
+  const lockStatus = inspectSiteLock(site);
   const now = Date.now();
-  const inCooldown = state.cooldownUntil > now;
-  let locked = false;
-  try {
-    if (fs.existsSync(lockPath)) {
-      const st = fs.statSync(lockPath);
-      locked = now - st.mtimeMs < 240000;
-    }
-  } catch {
-    locked = false;
-  }
+  const inRateLimitCooldown = state.rateLimitCooldownUntil > now;
+  const inCaptchaCooldown = state.captchaCooldownUntil > now;
+  const inCooldown = inRateLimitCooldown || inCaptchaCooldown;
+  const effectiveUntil = Math.max(state.rateLimitCooldownUntil, state.captchaCooldownUntil);
   return {
     site,
-    locked,
+    locked: lockStatus.locked,
+    lockHolderPid: lockStatus.locked ? lockStatus.info?.pid ?? null : null,
     recentRequests10m: state.history.length,
     lastFinishedAt: state.lastFinishedAt || null,
     inCooldown,
-    cooldownRemainingSec: inCooldown ? Math.ceil((state.cooldownUntil - now) / 1000) : 0,
-    cooldownReason: inCooldown ? state.cooldownReason : null,
+    inRateLimitCooldown,
+    rateLimitRemainingSec: inRateLimitCooldown ? Math.ceil((state.rateLimitCooldownUntil - now) / 1000) : 0,
+    rateLimitReason: inRateLimitCooldown ? state.rateLimitReason : null,
+    inCaptchaCooldown,
+    captchaRemainingSec: inCaptchaCooldown ? Math.ceil((state.captchaCooldownUntil - now) / 1000) : 0,
+    captchaReason: inCaptchaCooldown ? state.captchaReason : null,
+    cooldownRemainingSec: inCooldown ? Math.ceil((effectiveUntil - now) / 1000) : 0,
+    cooldownReason: inRateLimitCooldown ? state.rateLimitReason : (inCaptchaCooldown ? state.captchaReason : null),
   };
 }
 
-export function clearSiteCooldown(site = "pkulaw") {
-  const { statePath } = getGuardPaths(site);
-  const state = readGuardState(statePath);
-  state.cooldownUntil = 0;
-  state.cooldownReason = null;
-  writeGuardState(statePath, state);
-  return { cleared: true, site };
+export function recordSiteCooldown(site = "pkulaw", { rateLimited = false, captchaRequired = false, cooldownSec = 0, reason = null } = {}) {
+  return updateGuardStateSafe(site, (cur) => {
+    const now = Date.now();
+    if (rateLimited) {
+      const sec = cooldownSec > 0 ? cooldownSec : 600;
+      cur.rateLimitCooldownUntil = Math.max(cur.rateLimitCooldownUntil, now + sec * 1000);
+      cur.rateLimitReason = reason || "触发网站限流风控，建议冷却后重试或回退元典智库";
+    }
+    if (captchaRequired) {
+      const sec = cooldownSec > 0 ? cooldownSec : 180;
+      cur.captchaCooldownUntil = Math.max(cur.captchaCooldownUntil, now + sec * 1000);
+      cur.captchaReason = reason || "触发人机验证，请手动完成后继续或回退元典智库";
+    }
+    return cur;
+  });
+}
+
+export function clearSiteCooldown(site = "pkulaw", { scope = "all" } = {}) {
+  const mode = String(scope || "all").toLowerCase();
+  updateGuardStateSafe(site, (cur) => {
+    if (mode === "captcha") {
+      cur.captchaCooldownUntil = 0;
+      cur.captchaReason = null;
+    } else if (mode === "rate_limit") {
+      cur.rateLimitCooldownUntil = 0;
+      cur.rateLimitReason = null;
+    } else {
+      cur.rateLimitCooldownUntil = 0;
+      cur.rateLimitReason = null;
+      cur.captchaCooldownUntil = 0;
+      cur.captchaReason = null;
+    }
+    return cur;
+  });
+  return { cleared: true, site, scope: mode };
 }
 
 export async function acquireSiteRateGuard(
@@ -1005,79 +1827,137 @@ export async function acquireSiteRateGuard(
   } = {},
 ) {
   fs.mkdirSync(RATE_GUARD_DIR, { recursive: true });
-  const { lockPath, statePath } = getGuardPaths(site);
+  const { lockPath, reclaimLockPath, statePath } = getGuardPaths(site);
 
-  const preState = readGuardState(statePath);
-  const nowPre = Date.now();
-  if (!ignoreCooldown && preState.cooldownUntil > nowPre) {
-    return {
-      allowed: false,
-      inCooldown: true,
-      cooldownRemainingSec: Math.ceil((preState.cooldownUntil - nowPre) / 1000),
-      cooldownReason: preState.cooldownReason || "此前触发频控/风控冷却",
-      recentRequests10m: preState.history.length,
-      waitedMs: 0,
-      release() {},
-    };
-  }
+  const checkCooldownBlocked = (st) => {
+    const now = Date.now();
+    const rateActive = st.rateLimitCooldownUntil > now;
+    const capActive = st.captchaCooldownUntil > now;
+    if (!ignoreCooldown && (rateActive || capActive)) {
+      const until = Math.max(st.rateLimitCooldownUntil, st.captchaCooldownUntil);
+      return {
+        allowed: false,
+        inCooldown: true,
+        inRateLimitCooldown: rateActive,
+        inCaptchaCooldown: capActive,
+        cooldownRemainingSec: Math.ceil((until - now) / 1000),
+        cooldownReason: rateActive
+          ? (st.rateLimitReason || "触发限流风控冷却")
+          : (st.captchaReason || "触发人机验证冷却"),
+        recentRequests10m: st.history.length,
+        waitedMs: 0,
+        setChildPid() {},
+        release() {},
+      };
+    }
+    return null;
+  };
 
-  // 跨进程单并发互斥锁：杜绝多子智能体/多命令并发请求触发风控
+  const preBlocked = checkCooldownBlocked(readGuardStateUnlocked(statePath));
+  if (preBlocked) return preBlocked;
+
+  const lockId = crypto.randomUUID();
   const lockStart = Date.now();
-  let lockFd = null;
-  while (lockFd === null) {
+  let lockPayload = {
+    lockId,
+    pid: process.pid,
+    childPid: null,
+    hostname: os.hostname(),
+    site: safeSiteKey(site),
+    acquiredAt: Date.now(),
+    heartbeatAt: Date.now(),
+  };
+
+  let acquired = false;
+  while (!acquired) {
     try {
-      lockFd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), "utf8");
-      fs.closeSync(lockFd);
+      lockPayload.acquiredAt = Date.now();
+      lockPayload.heartbeatAt = lockPayload.acquiredAt;
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeFileSync(fd, JSON.stringify(lockPayload), "utf8");
+      fs.closeSync(fd);
+      acquired = true;
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
-      try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 240000) {
-          fs.unlinkSync(lockPath);
+      const inspection = inspectSiteLock(site);
+      if (inspection.stale && inspection.info) {
+        try {
+          withShortFileLockSync(reclaimLockPath, () => {
+            const recheck = inspectSiteLock(site);
+            if (recheck.stale && recheck.info && recheck.info.lockId === inspection.info.lockId) {
+              if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+            }
+          }, 1500);
           continue;
+        } catch {
+          // another competitor is reclaiming
         }
-      } catch {
-        continue;
       }
       if (Date.now() - lockStart > lockTimeoutMs) {
         return {
           allowed: false,
           inCooldown: false,
           lockTimeout: true,
-          cooldownReason: "等待前序同站点任务释放并发锁超时（避免并发触发限流）",
+          cooldownReason: "等待前序同站点任务释放并发锁超时",
           waitedMs: Date.now() - lockStart,
+          setChildPid() {},
           release() {},
         };
       }
-      await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 300)));
+      await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
     }
   }
 
-  const releaseLockFile = () => {
+  const persistLockHeartbeat = () => {
     try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      const cur = readLockJson(lockPath);
+      if (!cur || cur.lockId !== lockId) return;
+      lockPayload.heartbeatAt = Date.now();
+      const tmp = `${lockPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(lockPayload), "utf8");
+      try {
+        fs.renameSync(tmp, lockPath);
+      } catch {
+        fs.writeFileSync(lockPath, JSON.stringify(lockPayload), "utf8");
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } catch {
       // ignore
     }
   };
 
-  // 获取锁后再复检一次冷却期（防止排队期间前序任务刚触发风控）
-  const state = readGuardState(statePath);
-  const nowLocked = Date.now();
-  if (!ignoreCooldown && state.cooldownUntil > nowLocked) {
+  const heartbeatTimer = setInterval(persistLockHeartbeat, LOCK_HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref();
+
+  const releaseLockFile = () => {
+    clearInterval(heartbeatTimer);
+    try {
+      const cur = readLockJson(lockPath);
+      if (cur && cur.lockId === lockId && fs.existsSync(lockPath)) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const onSignal = (sig) => {
+    terminateAllActiveChildren();
     releaseLockFile();
-    return {
-      allowed: false,
-      inCooldown: true,
-      cooldownRemainingSec: Math.ceil((state.cooldownUntil - nowLocked) / 1000),
-      cooldownReason: state.cooldownReason || "前序任务触发风控冷却",
-      recentRequests10m: state.history.length,
-      waitedMs: Date.now() - lockStart,
-      release() {},
-    };
+    process.exit(sig === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  const lockedBlocked = checkCooldownBlocked(readGuardStateUnlocked(statePath));
+  if (lockedBlocked) {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    releaseLockFile();
+    return { ...lockedBlocked, waitedMs: Date.now() - lockStart };
   }
 
+  const state = readGuardStateUnlocked(statePath);
   let throttleWaitedMs = 0;
   if (!noThrottle && state.lastFinishedAt > 0) {
     const isBurst = state.history.length >= burstThreshold;
@@ -1096,27 +1976,36 @@ export async function acquireSiteRateGuard(
   return {
     allowed: true,
     inCooldown: false,
+    lockId,
     recentRequests10m: state.history.length,
     waitedMs: Date.now() - lockStart,
     throttleWaitedMs,
+    setChildPid(childPid) {
+      lockPayload.childPid = childPid || null;
+      persistLockHeartbeat();
+    },
     release({ rateLimited = false, captchaRequired = false, cooldownSec = 0, reason = null } = {}) {
       if (released) return;
       released = true;
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
       try {
-        const cur = readGuardState(statePath);
-        const now = Date.now();
-        cur.lastFinishedAt = now;
-        cur.history = [...cur.history.filter((ts) => now - ts <= TEN_MINUTES_MS), now];
-        if (rateLimited) {
-          const sec = cooldownSec > 0 ? cooldownSec : 600;
-          cur.cooldownUntil = Math.max(cur.cooldownUntil, now + sec * 1000);
-          cur.cooldownReason = reason || "触发网站限流风控，建议冷却后重试或立即回退元典智库";
-        } else if (captchaRequired) {
-          const sec = cooldownSec > 0 ? cooldownSec : 180;
-          cur.cooldownUntil = Math.max(cur.cooldownUntil, now + sec * 1000);
-          cur.cooldownReason = reason || "触发人机验证，请手动通过或回退元典智库";
-        }
-        writeGuardState(statePath, cur);
+        updateGuardStateSafe(site, (cur) => {
+          const now = Date.now();
+          cur.lastFinishedAt = now;
+          cur.history = [...cur.history.filter((ts) => now - ts <= TEN_MINUTES_MS), now];
+          if (rateLimited) {
+            const sec = cooldownSec > 0 ? cooldownSec : 600;
+            cur.rateLimitCooldownUntil = Math.max(cur.rateLimitCooldownUntil, now + sec * 1000);
+            cur.rateLimitReason = reason || "触发网站限流风控，建议冷却后重试或回退元典智库";
+          }
+          if (captchaRequired) {
+            const sec = cooldownSec > 0 ? cooldownSec : 180;
+            cur.captchaCooldownUntil = Math.max(cur.captchaCooldownUntil, now + sec * 1000);
+            cur.captchaReason = reason || "触发人机验证，请手动完成后继续或回退元典智库";
+          }
+          return cur;
+        });
       } finally {
         releaseLockFile();
       }
@@ -1125,7 +2014,7 @@ export async function acquireSiteRateGuard(
 }
 
 // ============================================================
-// 纯 Node 侧跨平台安全文件名工具（供离线导出与回退存档复用）
+// 纯 Node 侧跨平台安全文件名与法律 RIS 离线兜底
 // ============================================================
 
 export function sanitizeFilenameNode(rawName, targetDir, fallbackExt = "txt") {
@@ -1162,9 +2051,49 @@ export function resolveUniqueSavePathNode(targetPath) {
   return candidate;
 }
 
+export function buildLegalRis(items = []) {
+  const list = Array.isArray(items) ? items : [items];
+  return (
+    list
+      .filter(Boolean)
+      .map((item) => {
+        const csl = item.zoteroPayload?.cslJson || item.cslJson || item;
+        const isLaw = csl.type === "legislation" || item.type === "法规" || item.type === "法条";
+        const lines = [`TY  - ${isLaw ? "STAT" : "CASE"}`];
+        if (csl.title) lines.push(`TI  - ${csl.title}`);
+        if (csl.authority) lines.push(`PB  - ${csl.authority}`);
+        if (csl.number) lines.push(`M1  - ${csl.number}`);
+        const dateParts = csl.issued?.["date-parts"]?.[0];
+        if (Array.isArray(dateParts) && dateParts.length > 0) {
+          lines.push(`PY  - ${dateParts[0]}`);
+          if (dateParts.length >= 3) {
+            lines.push(
+              `DA  - ${dateParts[0]}/${String(dateParts[1]).padStart(2, "0")}/${String(dateParts[2]).padStart(2, "0")}`,
+            );
+          }
+        }
+        if (csl.note) {
+          for (const nl of String(csl.note).split(/\r?\n/).filter(Boolean)) {
+            lines.push(`N1  - ${nl}`);
+          }
+        }
+        const tags = item.zoteroPayload?.tags || item.tags || [];
+        for (const t of tags) {
+          if (t) lines.push(`KW  - ${t}`);
+        }
+        if (csl.URL) lines.push(`UR  - ${csl.URL}`);
+        lines.push("ER  - ");
+        return lines.join("\n");
+      })
+      .join("\n\n") + "\n"
+  );
+}
+
 // ============================================================
-// 元典智库（open.chineselaw.com/mcp）零硬编码 Token 探测
+// 元典智库零硬编码 Token 探测与 HTTPS 端点白名单校验
 // ============================================================
+
+export const OFFICIAL_YUANDIAN_HOST = "open.chineselaw.com";
 
 function isPlaceholderToken(tok) {
   if (!tok) return true;
@@ -1183,15 +2112,53 @@ function stripBearer(val) {
   return String(val || "").replace(/^Bearer\s+/i, "").trim();
 }
 
+export function validateYuandianEndpoint(rawUrl, { allowCustomEndpoint = false } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return {
+      ok: false,
+      isOfficial: false,
+      endpointHost: null,
+      actionRequired: "INVALID_YUANDIAN_ENDPOINT",
+      error: `无效的元典 MCP 地址：${rawUrl}`,
+    };
+  }
+  if (parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      isOfficial: false,
+      endpointHost: parsed.host,
+      actionRequired: "INVALID_YUANDIAN_ENDPOINT",
+      error: `元典 MCP 地址必须使用 HTTPS 协议，当前为：${parsed.protocol}`,
+    };
+  }
+  const isOfficial = parsed.hostname.toLowerCase() === OFFICIAL_YUANDIAN_HOST;
+  if (!isOfficial && !allowCustomEndpoint) {
+    return {
+      ok: false,
+      isOfficial: false,
+      endpointHost: parsed.host,
+      actionRequired: "CONFIRM_CUSTOM_YUANDIAN_ENDPOINT",
+      error: `检测到非官方元典 MCP 目标主机（${parsed.host}，官方应为 ${OFFICIAL_YUANDIAN_HOST}）。为防止 Token 与法律文本泄露，默认拒绝发送；如确需访问自定义端点，请显式传入 --allow-custom-endpoint。`,
+    };
+  }
+  return { ok: true, isOfficial, endpointHost: parsed.host, url: parsed.toString() };
+}
+
 export function resolveYuandianToken({ includeSecret = false } = {}) {
   const defaultUrl = process.env.YUANDIAN_MCP_URL?.trim() || "https://open.chineselaw.com/mcp";
 
   const envTok = stripBearer(process.env.YUANDIAN_API_TOKEN || process.env.YUANDIAN_TOKEN || "");
   if (!isPlaceholderToken(envTok)) {
+    const ep = validateYuandianEndpoint(defaultUrl, { allowCustomEndpoint: true });
     return {
       configured: true,
       source: process.env.YUANDIAN_API_TOKEN ? "env:YUANDIAN_API_TOKEN" : "env:YUANDIAN_TOKEN",
       url: defaultUrl,
+      endpointHost: ep.endpointHost,
+      isOfficialEndpoint: ep.isOfficial,
       tokenMasked: maskToken(envTok),
       ...(includeSecret ? { token: envTok } : {}),
     };
@@ -1226,10 +2193,14 @@ export function resolveYuandianToken({ includeSecret = false } = {}) {
         "";
       const tok = stripBearer(authHeader);
       if (!isPlaceholderToken(tok)) {
+        const finalUrl = entry.url || defaultUrl;
+        const ep = validateYuandianEndpoint(finalUrl, { allowCustomEndpoint: true });
         return {
           configured: true,
           source: `mcp_config:${path.basename(cfgPath)}`,
-          url: entry.url || defaultUrl,
+          url: finalUrl,
+          endpointHost: ep.endpointHost,
+          isOfficialEndpoint: ep.isOfficial,
           tokenMasked: maskToken(tok),
           ...(includeSecret ? { token: tok } : {}),
         };
@@ -1239,10 +2210,13 @@ export function resolveYuandianToken({ includeSecret = false } = {}) {
     }
   }
 
+  const ep = validateYuandianEndpoint(defaultUrl, { allowCustomEndpoint: true });
   return {
     configured: false,
     source: null,
     url: defaultUrl,
+    endpointHost: ep.endpointHost,
+    isOfficialEndpoint: ep.isOfficial,
     tokenMasked: null,
     ...(includeSecret ? { token: null } : {}),
   };

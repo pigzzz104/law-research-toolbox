@@ -50,7 +50,7 @@ description: Use when searching Chinese judicial cases or statutes on PKULaw (�
 | **【元典回退】**权威/普通/语义类案检索 | `node "<skill-dir>/scripts/yuandian.mjs" search-case --mode authoritative\|judicial\|semantic --q "关键词" --reasoning "本院认为关键词" --limit 10` |
 | **【元典回退】**案例详情与原文 `.txt` 导出 | `node "<skill-dir>/scripts/yuandian.mjs" case-detail --from-file "<绝对路径>/yd_cases.json" --save-dir "<绝对路径目录>"` |
 | **【元典回退】**法规/法条检索与详情 | `node "<skill-dir>/scripts/yuandian.mjs" search-law --mode regulation\|article\|semantic --name "民法典" --q "违约金"` / `law-detail --name "中华人民共和国民法典" --article "585"` |
-| **【元典回退】**法律引用幻觉校验 | `node "<skill-dir>/scripts/yuandian.mjs" hall-detect --in "<绝对路径>/草稿.md"` |
+| **【元典回退】**法律引用幻觉校验 | `node "<skill-dir>/scripts/yuandian.mjs" hall-detect --in "<绝对路径>/草稿.md"`，默认仅抽提结构化引用标识外发，原文外发须显式传 `--allow-raw-text --confirm-external-send` |
 
 ## 典型端到端工作流
 
@@ -73,9 +73,12 @@ node "<skill-dir>/scripts/pkulaw.mjs" download --space-id 16 --keep-space --url 
 node "<skill-dir>/scripts/pkulaw.mjs" close --space-id 16
 ```
 
-## Zotero 联动（已配置 `zotero` MCP 时可选）
+## Zotero 联动
 
-- `detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`）：调用任何 `zotero_*` MCP 工具前先运行 `node "<skill-dir>/scripts/pkulaw.mjs" ensure-zotero`（未运行时自动后台启动并等待本地 API 就绪）；随后先调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case`/`statute` 条目，再调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（`caseName`/`court`/`dateDecided` 或 `nameOfAct`/`dateEnacted`），最后用 `zotero_attach_file` 挂载下载好的官方 `.doc`/`.pdf`/`.txt` 原件。
+- `detail` 与元典详情返回的每条案例或法规自带 `zoteroPayload`，含 `cslJson`、`updateFields`、`conditionalDateFields`、`dedupeKey`、`dedupeQuery`、`tags` 与 `offlineRis`。
+- 本地写入前先运行 `node "<skill-dir>/scripts/pkulaw.mjs" ensure-zotero` 确认 `readReady: true`，再调用 `zotero_write_capabilities` 核实本地写入模式，严禁未经授权切入 `hybrid` 或云端模式。
+- 写前先按 `dedupeQuery` 查重并回读核对身份；新建条目后先调用 `zotero_get_item_metadata(item_key)` 回读，仅补写缺失的 `updateFields`，且仅当原生日期为空时补写 `conditionalDateFields`，补写后再次回读确认日期无重复拼接，再挂载已验真原件。写入受阻时使用 `offlineRis` 或 `cslJson` 离线归档。
+- 调用原生 `yuandian_hall_detect` 前，严禁直接传入未脱敏论文草稿、当事人信息或涉密内容；须先完成结构化引文抽提与脱敏，向用户说明目标主机并取得明确授权。
 
 ## 深入参考文档
 

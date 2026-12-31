@@ -7,15 +7,17 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   acquireSiteRateGuard,
+  buildLegalRis,
   clearSiteCooldown,
   closeTaskSpaceById,
   ensureZoteroRunning,
   getRateGuardStatus,
-  loadUrlsFromOpts,
+  loadTargetsFromOpts,
   parseBool,
   parseCliArgs,
   parseIntOpt,
   probeZoteroLocalApi,
+  recordSiteCooldown,
   resolveYuandianToken,
   runDoctor,
   runEgoScript,
@@ -39,12 +41,15 @@ const USAGE = `北大法宝 V6 浏览器自动化检索工具 (pkulaw.mjs)
   close          关闭并清理 ego-browser 任务空间
 
 通用选项:
-  --space-id <N>       复用已有的 ego-browser TaskSpace ID
-  --keep-space         命令结束后不关闭 TaskSpace（便于多步连续操作）
-  --timeout <ms>       页面导航超时毫秒数（默认 30000）
-  --ignore-cooldown    忽略本地记录的风控冷却期强制继续（慎用）
-  --no-throttle        跳过跨命令防限流节流等待（仅调试用，易触发风控）
-  --out <path>         将 JSON/文本结果保存到绝对路径
+  --space-id <N>         复用已有的 ego-browser TaskSpace ID
+  --keep-space           命令结束后不关闭 TaskSpace
+  --allow-external-space 显式授权复用或关闭非本站点登记的 TaskSpace
+  --timeout <ms>         页面导航超时毫秒数（默认 30000）
+  --ignore-cooldown      忽略本地记录的风控冷却期强制继续（慎用）
+  --no-throttle          跳过跨命令防限流节流等待（仅调试用，易触发风控）
+  --allow-partial        上游检索结果不完整时显式授权继续部分处理
+  --overwrite            单篇 --out 目标已存在时显式允许覆盖
+  --out <path>           将 JSON/文本结果保存到绝对路径
 
 search 选项:
   --db <case|law>      数据库频道：case(司法案例, 默认) | law(法律法规)
@@ -124,54 +129,84 @@ function buildPkulawZoteroPayload(doc) {
       fmap["效力位阶"] ? `效力位阶: ${fmap["效力位阶"]}` : null,
     ].filter(Boolean);
     const tags = [...new Set(["北大法宝", fmap["效力位阶"], fmap["时效性"], fmap["法规类别"]].filter(Boolean))];
+    const cslJson = stripUndefined({
+      type: "legislation",
+      title: doc.title,
+      authority,
+      number,
+      issued: dateParts ? { "date-parts": dateParts } : undefined,
+      note: noteLines.join("\n") || undefined,
+      URL: doc.url,
+      language: "zh-CN",
+    });
+    const dedupeKey = [
+      "law",
+      doc.fbCode || "",
+      (doc.title || "").replace(/\s+/g, ""),
+      number || "",
+      enactedIso || "",
+    ].join("|");
     return {
-      cslJson: stripUndefined({
-        type: "legislation",
-        title: doc.title,
-        authority,
-        number,
-        issued: dateParts ? { "date-parts": dateParts } : undefined,
-        note: noteLines.join("\n") || undefined,
-        URL: doc.url,
-        language: "zh-CN",
-      }),
+      cslJson,
       updateFields: stripUndefined({
         nameOfAct: doc.title,
+      }),
+      conditionalDateFields: stripUndefined({
         dateEnacted: enactedIso,
       }),
+      readBackRequired: true,
+      dedupeKey,
+      dedupeQuery: doc.fbCode || number || doc.title || "",
       tags,
+      offlineRis: buildLegalRis([{ zoteroPayload: { cslJson, tags } }]),
     };
   }
   const court = fmap["审理法院"] || undefined;
   const caseNo = fmap["案号"] || undefined;
+  const docType = fmap["文书类型"] || undefined;
   const { iso: decidedIso, dateParts } = parseDateParts(fmap["审结日期"] || fmap["裁判日期"]);
   const rawCause = (fmap["案由"] || "").replace(/案由释义$/g, "").replace(/注(?=>|\s|$)/g, "").trim();
   const leafCause = rawCause ? rawCause.split(">").map((s) => s.trim()).filter(Boolean).pop() : undefined;
   const noteLines = [
     doc.fbCode ? `法宝引证码: ${doc.fbCode}` : null,
-    fmap["文书类型"] ? `文书类型: ${fmap["文书类型"]}` : null,
+    docType ? `文书类型: ${docType}` : null,
     fmap["审理程序"] ? `审理程序: ${fmap["审理程序"]}` : null,
     fmap["结果类型"] ? `结果类型: ${fmap["结果类型"]}` : null,
     fmap["参照级别"] ? `参照级别: ${fmap["参照级别"]}` : null,
   ].filter(Boolean);
   const tags = [...new Set(["北大法宝", leafCause, fmap["案件类型"], fmap["参照级别"]].filter(Boolean))];
+  const cslJson = stripUndefined({
+    type: "legal_case",
+    title: doc.title,
+    authority: court,
+    number: caseNo,
+    issued: dateParts ? { "date-parts": dateParts } : undefined,
+    note: noteLines.join("\n") || undefined,
+    URL: doc.url,
+    language: "zh-CN",
+  });
+  const dedupeKey = [
+    "case",
+    doc.fbCode || "",
+    caseNo || "",
+    court || "",
+    docType || "",
+    decidedIso || "",
+  ].join("|");
   return {
-    cslJson: stripUndefined({
-      type: "legal_case",
-      title: doc.title,
-      authority: court,
-      number: caseNo,
-      issued: dateParts ? { "date-parts": dateParts } : undefined,
-      note: noteLines.join("\n") || undefined,
-      URL: doc.url,
-      language: "zh-CN",
-    }),
+    cslJson,
     updateFields: stripUndefined({
       caseName: doc.title,
       court,
+    }),
+    conditionalDateFields: stripUndefined({
       dateDecided: decidedIso,
     }),
+    readBackRequired: true,
+    dedupeKey,
+    dedupeQuery: doc.fbCode || caseNo || doc.title || "",
     tags,
+    offlineRis: buildLegalRis([{ zoteroPayload: { cslJson, tags } }]),
   };
 }
 
@@ -184,12 +219,47 @@ function parseFilters(rawFilters) {
 }
 
 const PKULAW_HELPERS = String.raw`
+async function installHttpStatusProbe(page) {
+  await page.evaluate(() => {
+    if (window.__pkulawHttpProbeInstalled) return;
+    window.__pkulawHttpProbeInstalled = true;
+    window.__pkulawHttp429 = [];
+    const record = (status, url) => {
+      if (status === 429) {
+        window.__pkulawHttp429.push({ status, url: String(url || ""), at: Date.now() });
+      }
+    };
+    const origFetch = window.fetch;
+    if (typeof origFetch === "function") {
+      window.fetch = function(...args) {
+        return origFetch.apply(this, args).then((res) => {
+          if (res && res.status === 429) record(res.status, res.url || args[0]);
+          return res;
+        });
+      };
+    }
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+      this.__pkulawUrl = url;
+      return origOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function(...args) {
+      this.addEventListener("loadend", function() {
+        if (this.status === 429) record(this.status, this.responseURL || this.__pkulawUrl);
+      });
+      return origSend.apply(this, args);
+    };
+  }).catch(() => {});
+}
+
 async function detectAuthAndCaptcha(page) {
   const captchaRequired = await detectVisibleCaptcha(page);
   const info = await page.evaluate(() => {
     const url = location.href;
     const title = document.title;
-    const bodyText = (document.body?.innerText || "").slice(0, 2000);
+    const rawBody = (document.body?.innerText || "").trim();
+    const bodyText = rawBody.slice(0, 2000);
     const modalText = [
       ...document.querySelectorAll('.layui-layer-content, .el-message__content, .el-message-box__message, .ant-message, .modal-body, .el-dialog__body, .error-tip, .limit-tip'),
     ]
@@ -197,11 +267,39 @@ async function detectAuthAndCaptcha(page) {
       .map(el => (el.innerText || "").replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join(" | ");
-    const combinedSignalText = [title, modalText, bodyText.slice(0, 1200)].join("\n");
-    const rateLimitRe = /(访问过于频繁|操作过于频繁|请求过于频繁|查询过于频繁|点击过于频繁|请稍后再试|触发.{0,4}风控|异常访问|流量异常|访问受限|账号.{0,6}受限|IP.{0,6}受限|今日.{0,10}(上限|次数)|浏览次数已达上限|下载次数已达上限|检索次数已达上限|too many requests|\b429\b)/i;
-    const rateMatch = combinedSignalText.match(rateLimitRe);
-    const rateLimited = !!rateMatch || /\/(429|limit|forbidden|waf|anti)/i.test(url);
-    const rateLimitSignal = rateMatch ? (modalText || rateMatch[0]).slice(0, 160) : (rateLimited ? url : null);
+
+    let http429Signal = null;
+    try {
+      const probed = Array.isArray(window.__pkulawHttp429) ? window.__pkulawHttp429 : [];
+      if (probed.length > 0) {
+        http429Signal = "HTTP 429 (" + (probed[probed.length - 1].url || "xhr/fetch") + ")";
+      }
+      if (!http429Signal && typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
+        const navs = performance.getEntriesByType("navigation") || [];
+        const resEntries = performance.getEntriesByType("resource") || [];
+        const hit = [...navs, ...resEntries].find((e) => Number(e.responseStatus) === 429);
+        if (hit) http429Signal = "HTTP 429 (" + (hit.name || url) + ")";
+      }
+    } catch {}
+
+    const strictRateRe = /(访问过于频繁|操作过于频繁|请求过于频繁|查询过于频繁|点击过于频繁|请稍后再试|触发.{0,4}风控|异常访问|流量异常|访问受限|账号.{0,6}受限|IP.{0,6}受限|今日.{0,10}(上限|次数)|浏览次数已达上限|下载次数已达上限|检索次数已达上限|too many requests|http\s*429|429\s+too\s+many)/i;
+    const titleRateRe = /(429|too many requests|访问受限|访问过于频繁|操作过于频繁)/i;
+    const urlRateLimited = /\/(429|limit|forbidden|waf|anti)(\/|$|\?)/i.test(url);
+    const titleMatch = title.match(titleRateRe);
+    const modalMatch = modalText.match(strictRateRe);
+    const hasNormalContent = Boolean(
+      document.querySelector('#divFullText, .fulltext, .list-con, .list-wrap, .adv-form-wrap, .result-list, .search-list, .fields')
+    );
+    const shortErrorMatch = !hasNormalContent && rawBody.length > 0 && rawBody.length < 800
+      ? rawBody.match(strictRateRe)
+      : null;
+
+    const rateLimited = Boolean(http429Signal || urlRateLimited || titleMatch || modalMatch || shortErrorMatch);
+    const rateLimitSignal = http429Signal
+      || (modalMatch ? modalText.slice(0, 160) : null)
+      || (titleMatch ? title.slice(0, 160) : null)
+      || (shortErrorMatch ? shortErrorMatch[0].slice(0, 160) : null)
+      || (urlRateLimited ? url : null);
 
     const headerScope = document.querySelector('header, .header, .logo-nav, .top-nav, .nav-wrap') || document.body || document.documentElement;
     if (!headerScope) {
@@ -224,7 +322,7 @@ async function detectAuthAndCaptcha(page) {
     }
     const hasLogout = [...document.querySelectorAll('a, span, button')].some(el => /^(退出|退出登录|切换登录个人账号)$/.test((el.innerText || "").trim()));
     const onLoginPage = /login|passport|carsi|sso/i.test(url) || /用户登录|机构登录/.test(title);
-    const loggedIn = !onLoginPage && (!!account || hasLogout || (loginBtns.length === 0 && /pkulaw\.com/.test(url) && !!document.body && !/请先登录/.test(bodyText)));
+    const loggedIn = !rateLimited && !onLoginPage && (!!account || hasLogout || (loginBtns.length === 0 && /pkulaw\.com/.test(url) && !!document.body && hasNormalContent && !/请先登录/.test(bodyText)));
     return { url, title, loggedIn, account, onLoginPage, rateLimited, rateLimitSignal };
   }).catch(() => ({ url: "", title: "", loggedIn: false, account: null, onLoginPage: false, rateLimited: false, rateLimitSignal: null }));
   return { ...info, captchaRequired };
@@ -491,18 +589,27 @@ async function extractResultRows(page, db, limit) {
 }
 `;
 
-function runPkulaw(jsBody, payload) {
-  return runEgoScript(jsBody, payload, { extraHelpers: PKULAW_HELPERS });
+function runPkulaw(jsBody, payload, { onChildSpawn = null } = {}) {
+  return runEgoScript(jsBody, payload, { extraHelpers: PKULAW_HELPERS, site: "pkulaw", onChildSpawn });
 }
 
 async function main() {
   const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
     multiFlags: ["filter", "url"],
-    boolFlags: ["keep-space", "no-start", "ignore-cooldown", "no-throttle", "help"],
+    boolFlags: [
+      "keep-space",
+      "no-start",
+      "ignore-cooldown",
+      "no-throttle",
+      "allow-external-space",
+      "overwrite",
+      "allow-partial",
+      "help",
+    ],
   });
 
   if (cmd === "doctor") {
-    const doc = runDoctor("pkulaw-search");
+    const doc = await runDoctor("pkulaw-search");
     doc.zoteroMcp.runtime = await probeZoteroLocalApi(1200);
     doc.yuandianFallback = resolveYuandianToken({ includeSecret: false });
     doc.rateLimitGuard = getRateGuardStatus("pkulaw");
@@ -512,7 +619,7 @@ async function main() {
   }
 
   if (cmd === "clear-cooldown") {
-    const res = clearSiteCooldown("pkulaw");
+    const res = clearSiteCooldown("pkulaw", { scope: "all" });
     console.log(JSON.stringify({ ok: true, ...res, status: getRateGuardStatus("pkulaw") }, null, 2));
     return;
   }
@@ -528,6 +635,9 @@ async function main() {
 
   const spaceId = parseIntOpt(opts["space-id"], null, "space-id");
   const keepSpace = parseBool(opts["keep-space"], false);
+  const allowExternalSpace = parseBool(opts["allow-external-space"], false);
+  const allowPartial = parseBool(opts["allow-partial"], false);
+  const overwrite = parseBool(opts.overwrite, false);
   const timeout = parseIntOpt(opts.timeout, 30000, "timeout");
   const ignoreCooldown = parseBool(opts["ignore-cooldown"], false);
   const noThrottle = parseBool(opts["no-throttle"], false);
@@ -569,17 +679,29 @@ async function main() {
   try {
 
   if (cmd === "close") {
-    result = closeTaskSpaceById(spaceId);
+    result = await closeTaskSpaceById(spaceId, { site: "pkulaw", allowExternalSpace });
   } else if (cmd === "login-check") {
     const targetUrl = opts.db === "law" ? "https://www.pkulaw.com/law" : "https://www.pkulaw.com/case";
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
-        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        const { task, page, owned } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.targetUrl, { timeout: PAYLOAD.timeout });
         await waitForDomReady(page, PAYLOAD.timeout);
+        await installHttpStatusProbe(page);
         await page.waitForTimeout(2000);
         const auth = await detectAuthAndCaptcha(page);
-        if (!auth.loggedIn || auth.captchaRequired) {
+        if (auth.rateLimited) {
+          await finishActiveTask();
+          emitResult({
+            ok: false,
+            spaceId: task.spaceId,
+            spaceKept: PAYLOAD.keepSpace || !owned,
+            ...auth,
+            actionRequired: "FALLBACK_TO_YUANDIAN",
+            fallbackRecommended: "yuandian",
+            message: "检查登录态时命中北大法宝限流风控（" + (auth.rateLimitSignal || "访问过于频繁") + "），建议立即切换元典智库回退。",
+          });
+        } else if (!auth.loggedIn || auth.captchaRequired) {
           if (!auth.loggedIn && !auth.onLoginPage && !auth.captchaRequired) {
             const loginHref = await page.evaluate(() => {
               const a = [...document.querySelectorAll('a')].find(el => /^(登录|立即登录|请登录)$/.test(el.innerText.trim()) && el.offsetParent !== null);
@@ -607,33 +729,40 @@ async function main() {
               : "当前尚未登录北大法宝。已打开登录页面并移交浏览器控制权，请手动完成登录（支持账号密码、微信扫码或 CARSI 高校机构认证）后告知继续。",
           });
         } else {
-          if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          const fin = await finishActiveTask();
           emitResult({
             ok: true,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace,
+            spaceKept: !fin.closed,
             ...auth,
             message: "北大法宝已处于登录状态" + (auth.account ? "（账号：" + auth.account + "）" : ""),
           });
         }
       `,
-      { spaceId, targetUrl, timeout, keepSpace },
+      { spaceId, targetUrl, timeout, keepSpace, allowExternalSpace },
     );
+    if (result?.rateLimited) {
+      recordSiteCooldown("pkulaw", { rateLimited: true, reason: result.rateLimitSignal || result.message });
+    } else if (result?.captchaRequired) {
+      recordSiteCooldown("pkulaw", { captchaRequired: true, reason: result.message });
+    }
   } else if (cmd === "wait-login") {
     if (spaceId === null) throw new Error("wait-login 命令需要传入 --space-id <N>");
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.waitForTimeout(1000);
+        await installHttpStatusProbe(page);
         let auth = await detectAuthAndCaptcha(page);
-        if (!auth.loggedIn && !auth.captchaRequired) {
+        if (!auth.loggedIn && !auth.captchaRequired && !auth.rateLimited) {
           await page.goto("https://www.pkulaw.com/case", { timeout: PAYLOAD.timeout });
           await waitForDomReady(page, PAYLOAD.timeout);
+          await installHttpStatusProbe(page);
           await page.waitForTimeout(2000);
           auth = await detectAuthAndCaptcha(page);
         }
         const verified = auth.loggedIn && !auth.captchaRequired && !auth.rateLimited;
-        if (!verified) await task.handOff();
+        if (!verified && !auth.rateLimited) await task.handOff();
         emitResult({
           ok: verified,
           spaceId: task.spaceId,
@@ -650,9 +779,13 @@ async function main() {
                 : "仍未检测到登录态，已重新移交浏览器控制权，请确认已完成登录后告知继续。"),
         });
       `,
-      { spaceId, timeout },
+      { spaceId, timeout, allowExternalSpace },
     );
-    if (result?.ok) clearSiteCooldown("pkulaw");
+    if (result?.rateLimited) {
+      recordSiteCooldown("pkulaw", { rateLimited: true, reason: result.rateLimitSignal || result.message });
+    } else if (result?.ok) {
+      clearSiteCooldown("pkulaw", { scope: "captcha" });
+    }
   } else if (cmd === "search") {
     const db = opts.db || "case";
     const q = opts.q || "";
@@ -662,20 +795,21 @@ async function main() {
     const limit = parseIntOpt(opts.limit, 20, "limit");
     const entryUrl = db === "law" ? "https://www.pkulaw.com/law" : "https://www.pkulaw.com/case";
 
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
-        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        const { task, page, owned } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
         await waitForDomReady(page, PAYLOAD.timeout);
+        await installHttpStatusProbe(page);
         await humanWait(page, 1600, 2600);
         const auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired || auth.rateLimited) {
           if (!auth.rateLimited) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else await finishActiveTask();
           emitResult({
             ok: false,
             spaceId: task.spaceId,
-            spaceKept: auth.rateLimited ? PAYLOAD.keepSpace : true,
+            spaceKept: auth.rateLimited ? (PAYLOAD.keepSpace || !owned) : true,
             ...auth,
             actionRequired: auth.rateLimited ? "FALLBACK_TO_YUANDIAN" : auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN",
             fallbackRecommended: auth.rateLimited || auth.captchaRequired ? "yuandian" : undefined,
@@ -710,12 +844,13 @@ async function main() {
           await humanReadScroll(page, 1);
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
+          let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
           emitResult({
             ok: !afterAuth.captchaRequired && !afterAuth.rateLimited,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace || afterAuth.captchaRequired,
+            spaceKept: !closedNow,
             account: auth.account,
             captchaRequired: afterAuth.captchaRequired,
             rateLimited: afterAuth.rateLimited,
@@ -735,7 +870,8 @@ async function main() {
           });
         }
       `,
-      { spaceId, keepSpace, timeout, db, q, filters, sort, pageNum, limit, entryUrl },
+      { spaceId, keepSpace, allowExternalSpace, timeout, db, q, filters, sort, pageNum, limit, entryUrl },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "advanced") {
     const db = opts.db || "case";
@@ -753,20 +889,21 @@ async function main() {
       party: opts.party || "", party2: opts.party2 || "", partyOp: opts["party-op"] || "并且",
     };
 
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
-        const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
+        const { task, page, owned } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         await page.goto(PAYLOAD.entryUrl, { timeout: PAYLOAD.timeout });
         await waitForDomReady(page, PAYLOAD.timeout);
+        await installHttpStatusProbe(page);
         await humanWait(page, 1800, 2900);
         const auth = await detectAuthAndCaptcha(page);
         if (!auth.loggedIn || auth.captchaRequired || auth.rateLimited) {
           if (!auth.rateLimited) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else await finishActiveTask();
           emitResult({
             ok: false,
             spaceId: task.spaceId,
-            spaceKept: auth.rateLimited ? PAYLOAD.keepSpace : true,
+            spaceKept: auth.rateLimited ? (PAYLOAD.keepSpace || !owned) : true,
             ...auth,
             actionRequired: auth.rateLimited ? "FALLBACK_TO_YUANDIAN" : auth.captchaRequired ? "USER_SOLVE_CAPTCHA" : "USER_MANUAL_LOGIN",
             fallbackRecommended: auth.rateLimited || auth.captchaRequired ? "yuandian" : undefined,
@@ -876,12 +1013,13 @@ async function main() {
           await humanReadScroll(page, 1);
           const afterAuth = await detectAuthAndCaptcha(page);
           const data = await extractResultRows(page, PAYLOAD.db, PAYLOAD.limit);
+          let closedNow = false;
           if (afterAuth.captchaRequired) await task.handOff();
-          else if (!PAYLOAD.keepSpace) await task.finish({ keep: [] });
+          else { const fin = await finishActiveTask(); closedNow = !!fin.closed; }
           emitResult({
             ok: !afterAuth.captchaRequired && !afterAuth.rateLimited,
             spaceId: task.spaceId,
-            spaceKept: PAYLOAD.keepSpace || afterAuth.captchaRequired,
+            spaceKept: !closedNow,
             account: auth.account,
             captchaRequired: afterAuth.captchaRequired,
             rateLimited: afterAuth.rateLimited,
@@ -901,14 +1039,26 @@ async function main() {
           });
         }
       `,
-      { spaceId, keepSpace, timeout, db, entryUrl, advParams, filters, sort, pageNum, limit },
+      { spaceId, keepSpace, allowExternalSpace, timeout, db, entryUrl, advParams, filters, sort, pageNum, limit },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
   } else if (cmd === "detail") {
-    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
+    const loaded = loadTargetsFromOpts(opts.url, opts["urls-file"], { allowPartial });
+    if (loaded.blocked) {
+      result = {
+        ok: false,
+        upstreamIncomplete: true,
+        upstreamStatus: loaded.upstreamStatus,
+        skippedCount: loaded.skippedCount,
+        actionRequired: "UPSTREAM_INCOMPLETE",
+        error: "上游检索结果不完整或失败，默认拒绝继续提取详情。如确需处理已取得的部分链接，请传入 --allow-partial。",
+      };
+    } else {
+    const urls = loaded.targets.map((t) => t.url);
     if (urls.length === 0) throw new Error("detail 命令需要至少一个 --url 或 --urls-file");
     const rawDelay = parseIntOpt(opts.delay, 4000, "delay");
     const delay = noThrottle ? rawDelay : Math.max(2000, rawDelay);
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
         const { task, page } = await openSpace(PAYLOAD.spaceId, "北大法宝检索");
         const items = [];
@@ -920,12 +1070,12 @@ async function main() {
             const jitterHi = Math.round(PAYLOAD.delay * 1.35);
             await humanWait(page, jitterLo, jitterHi);
             if (i % 5 === 0) {
-              // 每抓取 5 篇文书模拟人工换气长停顿，显著降低批量风控概率
               await humanWait(page, 6000, 10000);
             }
           }
           await page.goto(u, { timeout: PAYLOAD.timeout });
           await waitForDomReady(page, PAYLOAD.timeout);
+          await installHttpStatusProbe(page);
           await humanWait(page, 1500, 2600);
           await humanReadScroll(page, 1);
           const auth = await detectAuthAndCaptcha(page);
@@ -960,11 +1110,15 @@ async function main() {
           });
           items.push(doc);
         }
-        if ((!stoppedForAuth || stoppedForAuth.rateLimited) && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        let closedNow = false;
+        if (!stoppedForAuth || stoppedForAuth.rateLimited) {
+          const fin = await finishActiveTask();
+          closedNow = !!fin.closed;
+        }
         emitResult({
           ok: !stoppedForAuth,
           spaceId: task.spaceId,
-          spaceKept: PAYLOAD.keepSpace || (!!stoppedForAuth && !stoppedForAuth.rateLimited),
+          spaceKept: !closedNow,
           rateLimited: !!stoppedForAuth?.rateLimited,
           captchaRequired: !!stoppedForAuth?.captchaRequired,
           actionRequired: stoppedForAuth
@@ -984,16 +1138,37 @@ async function main() {
           items,
         });
       `,
-      { spaceId, keepSpace, timeout, urls, delay },
+      { spaceId, keepSpace, allowExternalSpace, timeout, urls, delay },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
-    if (result?.ok && Array.isArray(result.items)) {
-      result.items = result.items.map((doc) => ({
-        ...doc,
-        zoteroPayload: buildPkulawZoteroPayload(doc),
-      }));
+    if (result && typeof result === "object") {
+      if (loaded.upstreamStatus.upstreamIncomplete) {
+        result.upstreamIncomplete = true;
+        result.upstreamStatus = loaded.upstreamStatus;
+        result.ok = false;
+      }
+      if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
+      if (Array.isArray(result.items)) {
+        result.items = result.items.map((doc) => ({
+          ...doc,
+          zoteroPayload: buildPkulawZoteroPayload(doc),
+        }));
+      }
+    }
     }
   } else if (cmd === "download") {
-    const urls = loadUrlsFromOpts(opts.url, opts["urls-file"]);
+    const loaded = loadTargetsFromOpts(opts.url, opts["urls-file"], { allowPartial });
+    if (loaded.blocked) {
+      result = {
+        ok: false,
+        upstreamIncomplete: true,
+        upstreamStatus: loaded.upstreamStatus,
+        skippedCount: loaded.skippedCount,
+        actionRequired: "UPSTREAM_INCOMPLETE",
+        error: "上游检索结果不完整或失败，默认拒绝继续下载。如确需处理已取得的部分链接，请传入 --allow-partial。",
+      };
+    } else {
+    const urls = loaded.targets.map((t) => t.url);
     if (urls.length === 0) throw new Error("download 命令需要至少一个 --url 或 --urls-file");
     const format = (opts.format || "word").toLowerCase();
     const formatMap = { word: "#tool-word", wps: "#tool-wps", pdf: "#tool-pdf", txt: "#tool-txt", html: "#tool-hyper", pure: "#tool-pure" };
@@ -1007,10 +1182,18 @@ async function main() {
     const outFile = opts.out ? path.resolve(opts.out) : null;
     if (!outDir && !outFile) throw new Error("download 命令需要指定 --out-dir <绝对目录> 或 --out <单文件绝对路径>");
     if (urls.length > 1 && outFile && !outDir) throw new Error("多篇下载请使用 --out-dir <绝对目录> 而非 --out");
+    if (outFile && urls.length === 1 && !overwrite && fs.existsSync(outFile)) {
+      result = {
+        ok: false,
+        actionRequired: "CONFIRM_OVERWRITE",
+        targetPath: outFile,
+        error: `目标文件已存在，默认拒绝覆盖以防丢失原件：${outFile}。如确需覆盖请显式传入 --overwrite。`,
+      };
+    } else {
     const rawDelay = parseIntOpt(opts.delay, 5000, "delay");
     const delay = noThrottle ? rawDelay : Math.max(2500, rawDelay);
 
-    result = runPkulaw(
+    result = await runPkulaw(
       String.raw`
         const fsMod = await import("node:fs/promises");
         const pathMod = await import("node:path");
@@ -1027,6 +1210,7 @@ async function main() {
           }
           await page.goto(u, { timeout: PAYLOAD.timeout });
           await waitForDomReady(page, PAYLOAD.timeout);
+          await installHttpStatusProbe(page);
           await humanWait(page, 1800, 2900);
           const auth = await detectAuthAndCaptcha(page);
           if (!auth.loggedIn || auth.captchaRequired || auth.rateLimited) {
@@ -1054,7 +1238,6 @@ async function main() {
           if (!prepared.ok) { downloaded.push({ url: u, ok: false, error: prepared.reason }); continue; }
 
           const dlPromise = page.waitForEvent("download", { timeout: 25000 }).catch(e => ({ __err: e.message }));
-          // 使用原生 DOM click() 触发确认下载，避免 Windows 窄视口或高 DPI 下右侧“类案报告”浮层拦截指针事件
           await page.evaluate(() => {
             const btn = document.querySelector('#linkDownload');
             if (btn) btn.click();
@@ -1070,22 +1253,67 @@ async function main() {
             continue;
           }
           const suggested = dl.suggestedFilename() || ("pkulaw_" + (i + 1) + "." + PAYLOAD.fallbackExt);
-          const effectiveDir = PAYLOAD.outDir || pathMod.dirname(PAYLOAD.outFile);
+          const isSingleOut = Boolean(PAYLOAD.outFile && PAYLOAD.urls.length === 1);
+          const effectiveDir = isSingleOut ? pathMod.dirname(PAYLOAD.outFile) : PAYLOAD.outDir;
           const safeName = sanitizeFilenameForCrossPlatform(suggested, effectiveDir, PAYLOAD.fallbackExt);
-          let savePath = PAYLOAD.outFile && PAYLOAD.urls.length === 1 ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
-          if (!(PAYLOAD.outFile && PAYLOAD.urls.length === 1)) {
-            savePath = await resolveUniqueSavePath(fsMod, pathMod, savePath);
+          const targetPath = isSingleOut ? PAYLOAD.outFile : pathMod.join(PAYLOAD.outDir, safeName);
+          await fsMod.mkdir(effectiveDir, { recursive: true });
+          const tempPath = pathMod.join(effectiveDir, ".lrt_pkulaw_" + process.pid + "_" + Date.now() + "_" + i + ".tmp");
+          try {
+            await dl.saveAs(tempPath);
+            const verify = await verifyDownloadedFile(fsMod, tempPath, PAYLOAD.format);
+            if (!verify.ok) {
+              await fsMod.unlink(tempPath).catch(() => {});
+              downloaded.push({
+                url: u,
+                ok: false,
+                format: PAYLOAD.format,
+                suggestedFilename: suggested,
+                ...verify,
+              });
+              continue;
+            }
+            const committed = await commitTempFileAtomically(fsMod, pathMod, tempPath, targetPath, {
+              overwrite: PAYLOAD.overwrite,
+              allowAutoRename: !isSingleOut,
+            });
+            if (!committed.ok) {
+              await fsMod.unlink(tempPath).catch(() => {});
+              downloaded.push({
+                url: u,
+                ok: false,
+                actionRequired: "CONFIRM_OVERWRITE",
+                targetPath: committed.targetPath,
+                error: "目标文件已存在，拒绝覆盖原件：" + committed.targetPath,
+              });
+              continue;
+            }
+            downloaded.push({
+              url: u,
+              ok: true,
+              format: PAYLOAD.format,
+              suggestedFilename: suggested,
+              savedPath: committed.savedPath,
+              sizeBytes: verify.sizeBytes,
+              detectedType: verify.detectedType,
+              formatVerified: verify.formatVerified,
+              contentVerified: verify.contentVerified,
+              manualCheckRequired: verify.manualCheckRequired || undefined,
+            });
+          } catch (saveErr) {
+            await fsMod.unlink(tempPath).catch(() => {});
+            downloaded.push({ url: u, ok: false, error: saveErr?.message || String(saveErr) });
           }
-          await fsMod.mkdir(pathMod.dirname(savePath), { recursive: true });
-          await dl.saveAs(savePath);
-          const st = await fsMod.stat(savePath);
-          downloaded.push({ url: u, ok: true, format: PAYLOAD.format, suggestedFilename: suggested, savedPath: savePath, sizeBytes: st.size });
         }
-        if ((!stoppedForAuth || stoppedForAuth.rateLimited) && !PAYLOAD.keepSpace) await task.finish({ keep: [] });
+        let closedNow = false;
+        if (!stoppedForAuth || stoppedForAuth.rateLimited) {
+          const fin = await finishActiveTask();
+          closedNow = !!fin.closed;
+        }
         emitResult({
-          ok: !stoppedForAuth && downloaded.every(d => d.ok),
+          ok: !stoppedForAuth && downloaded.length > 0 && downloaded.every(d => d.ok),
           spaceId: task.spaceId,
-          spaceKept: PAYLOAD.keepSpace || (!!stoppedForAuth && !stoppedForAuth.rateLimited),
+          spaceKept: !closedNow,
           rateLimited: !!stoppedForAuth?.rateLimited,
           captchaRequired: !!stoppedForAuth?.captchaRequired,
           actionRequired: stoppedForAuth
@@ -1103,8 +1331,19 @@ async function main() {
           stoppedForAuth,
         });
       `,
-      { spaceId, keepSpace, timeout, urls, format, fallbackExt, radioSel, keepFields, keepRelated, outDir, outFile, delay },
+      { spaceId, keepSpace, allowExternalSpace, overwrite, timeout, urls, format, fallbackExt, radioSel, keepFields, keepRelated, outDir, outFile, delay },
+      { onChildSpawn: (pid) => guard?.setChildPid(pid) },
     );
+    if (result && typeof result === "object") {
+      if (loaded.upstreamStatus.upstreamIncomplete) {
+        result.upstreamIncomplete = true;
+        result.upstreamStatus = loaded.upstreamStatus;
+        result.ok = false;
+      }
+      if (loaded.skippedCount > 0) result.skippedCount = loaded.skippedCount;
+    }
+    }
+    }
   } else {
     throw new Error(`未知命令: ${cmd}（运行 --help 查看帮助）`);
   }

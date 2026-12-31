@@ -1,6 +1,6 @@
 # 北大法宝法条与司法判例检索集成规范（基于 `pkulaw-search`）
 
-本规范用于指导 **北大法宝检索 Agent** 与 **案例分析 / 理论框架 / 规范审查 Agent** 在法学论文写作中调用同工具箱内的 `pkulaw-search` 技能（基于 `ego lite`），补齐「法条规范核验 + 判例实证取证」闭环。
+本规范用于指导 **北大法宝检索 Agent** 与 **案例分析 / 理论框架 / 规范审查 Agent** 在法学论文写作中调用同工具箱内的 `pkulaw-search` 技能，完成法条规范核验与判例实证取证。
 
 ---
 
@@ -48,14 +48,14 @@
 1. **严禁把评析/编者按当法院判词**：当 `detail` 返回 `hasEditorial: true` 时，务必区分法宝编辑撰写的【裁判要旨】/【评析】与法院原始判决正文；引用学理评析应如实标注出处，不可归于法院说理。
 2. **双引号原文 100% 逐字核对**：直接引述判决原文不得增删改字，删节处规范使用省略号。
 3. **不漏看裁判结果与后续审级**：核查是否存在二审改判或再审推翻一审观点的情形，避免误引已被撤销的裁判理由。
-4. **防风控限流与元典智库回退**：调用北大法宝须坚持单并发串行、先精筛再抓 5–8 篇详情。若北大法宝触发限流进入冷却期（`actionRequired: "FALLBACK_TO_YUANDIAN"`）、用户未安装 `ego lite` 或无北大法宝账号，立即回退至 `pkulaw-search` 内置的 `scripts/yuandian.mjs`（或已挂载的原生 `yuandian` MCP 工具）继续完成法条检索、类案检索与 `hall-detect` 引用幻觉校验；若两者均未配置，如实说明并标注 `[需用户核实]`，不阻断论文写作主流程。首次配置元典 Token 参见 `pkulaw-search/references/setup-yuandian-mcp.md`。
+4. **防风控限流、元典回退与外发脱敏**：调用北大法宝须坚持单并发串行、先精筛再抓 5–8 篇详情。若北大法宝触发限流进入冷却期、用户未安装 `ego lite` 或无北大法宝账号，立即回退至 `scripts/yuandian.mjs` 或原生 `yuandian` MCP 完成法条与类案检索；调用 `hall-detect` 或原生 `yuandian_hall_detect` 前，默认仅提交脱敏后的结构化法律引用标识，严禁直接向外部服务发送未脱敏论文草稿、当事人信息或涉密材料，确需发送全文须先告知目标主机并取得用户授权。首次配置元典 Token 参见 `pkulaw-search/references/setup-yuandian-mcp.md`。
 
 ---
 
-## 三、Zotero 入库联动（已配置 `zotero` MCP 时可选）
+## 三、Zotero 入库联动与离线兜底
 
-`pkulaw.mjs detail` 返回的每条案例或法规自带 `zoteroPayload`（含 `cslJson`、`updateFields`、`tags`），可按以下流程直接归档到本地 Zotero：
-1. **前置检查**：调用任何 `zotero_*` MCP 工具前，先执行 `node "<pkulaw-dir>/scripts/pkulaw.mjs" ensure-zotero` 检查 Zotero 运行态与本地 API（未运行时自动后台启动并等待就绪）；
-2. 调用 `zotero_add_item(source=JSON.stringify(doc.zoteroPayload.cslJson), source_type="csl_json", tags=doc.zoteroPayload.tags, attach_mode="none")` 创建 `case` 或 `statute` 条目；
-3. 紧接调用 `zotero_update_item(item_key, fields=doc.zoteroPayload.updateFields)` 补齐原生法律字段（案例：`caseName`/`court`/`dateDecided`；法规：`nameOfAct`/`dateEnacted`）；
-4. 若已通过 `pkulaw.mjs download` 下载官方 `.doc`/`.pdf`/`.txt` 原件，调用 `zotero_attach_file(item_key, file_path="<abs>", link_mode="import")` 挂载附件。详见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。
+`pkulaw.mjs detail` 与 `yuandian.mjs` 返回的每条案例或法规自带 `zoteroPayload`，含 `cslJson`、`updateFields`、`conditionalDateFields`、`dedupeKey`、`dedupeQuery`、`tags` 与 `offlineRis`：
+1. **分级前置检查**：本地写入前必须先运行 `node "<pkulaw-dir>/scripts/pkulaw.mjs" ensure-zotero` 确认 `readReady: true`，再调用 `zotero_write_capabilities` 核实本地写入模式，确认运行 Zotero 10+ 且非未经授权的 `hybrid` 或云端模式；若此前 Zotero 关闭态已触发 60 秒负缓存，须等待满 60 秒或重连 MCP 再复查。
+2. **查重复用与日期回读校验**：写入前先按 `dedupeQuery` 调用 `zotero_search_items` 并回读核对案号、法院、文书类型、日期、条号或来源标识，命中同一文书或法条时复用 `item_key`。新建条目后必须先调用 `zotero_get_item_metadata(item_key)` 回读，再仅补写缺失的 `updateFields`，且仅当原生 `dateDecided` 或 `dateEnacted` 为空时才补写 `conditionalDateFields`，补写后再次回读确认日期无重复拼接；校验失败立即停止挂附件并保留 `item_key` 上报。
+3. **验真原件挂载与同步检查**：仅对下载验真通过，即 `ok: true` 且 `formatVerified: true` 的原件，在用 `zotero_get_item_children` 核对未重复后调用 `zotero_attach_file`；涉密或未公开原件须先核实 Zotero 桌面端关闭文件云同步。
+4. **法律条目离线兜底**：当 Zotero 本地写入不可用或被拒时，直接使用 `zoteroPayload.cslJson` 或 `zoteroPayload.offlineRis` 中带 `CASE` 与 `STAT` 类型的书目归档，严禁套用 CNKI 期刊导出器。详见 [setup-zotero-mcp.md](./setup-zotero-mcp.md)。

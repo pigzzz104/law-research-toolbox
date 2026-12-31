@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  buildLegalRis,
   parseBool,
   parseCliArgs,
   parseIntOpt,
@@ -18,6 +19,7 @@ import {
   resolveUniqueSavePathNode,
   resolveYuandianToken,
   sanitizeFilenameNode,
+  validateYuandianEndpoint,
 } from "./ego-runtime.mjs";
 
 const USAGE = `元典智库开放平台回退检索工具 (yuandian.mjs)
@@ -35,8 +37,9 @@ const USAGE = `元典智库开放平台回退检索工具 (yuandian.mjs)
   hall-detect    法律引用幻觉校验（自动核验文本中的法条与案号引用是否准确）
 
 通用选项:
-  --timeout <ms>         HTTP 请求超时毫秒数（默认 30000）
-  --out <path>           保存 JSON 结果到绝对路径
+  --timeout <ms>            HTTP 请求超时毫秒数（默认 30000）
+  --allow-custom-endpoint   允许向非官方 HTTPS 端点发送请求（默认仅限 open.chineselaw.com）
+  --out <path>              保存 JSON 结果到绝对路径
 
 search-case 选项:
   --mode <m>             检索模式：auto(默认) | authoritative(权威案例) | judicial(普通案例) | semantic(语义检索)
@@ -91,8 +94,10 @@ law-detail 选项:
   --save-dir <dir>       将法规/法条全文导出为 .txt 文件至该目录
 
 hall-detect 选项:
-  --text <text>          待核验的法律文本
-  --in <path>            从文件读取待核验文本（自动兼容 UTF-8 / UTF-16 BOM）
+  --text <text>             待核验文本（默认仅抽提结构化法律引用标识，不发原文）
+  --in <path>               从文件读取待核验文本（默认仅抽提结构化引用标识）
+  --allow-raw-text          允许发送未抽提原文（须同时传 --confirm-external-send）
+  --confirm-external-send   确认向外部元典服务外发原文内容
 `;
 
 function stripEmpty(obj) {
@@ -141,9 +146,20 @@ function buildMissingTokenResult(cfg) {
   };
 }
 
-async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000 }) {
-  const res = await fetch(url, {
+async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000, allowCustomEndpoint = false }) {
+  const ep = validateYuandianEndpoint(url, { allowCustomEndpoint });
+  if (!ep.ok) {
+    return {
+      ok: false,
+      httpStatus: null,
+      endpointHost: ep.endpointHost,
+      actionRequired: ep.actionRequired,
+      error: ep.error,
+    };
+  }
+  const res = await fetch(ep.url, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -167,6 +183,7 @@ async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000 }
     return {
       ok: false,
       httpStatus: res.status,
+      endpointHost: ep.endpointHost,
       actionRequired: "CHECK_YUANDIAN_TOKEN",
       error: `元典智库鉴权失败（HTTP ${res.status}），请检查您的 API Token 是否有效或已过期。`,
     };
@@ -175,6 +192,7 @@ async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000 }
     return {
       ok: false,
       httpStatus: res.status,
+      endpointHost: ep.endpointHost,
       error: `元典智库请求失败（HTTP ${res.status}）：${rawText.slice(0, 300)}`,
     };
   }
@@ -197,12 +215,13 @@ async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000 }
   }
 
   if (!rpcObj) {
-    return { ok: false, httpStatus: res.status, error: "无法解析元典 MCP 响应" };
+    return { ok: false, httpStatus: res.status, endpointHost: ep.endpointHost, error: "无法解析元典 MCP 响应" };
   }
   if (rpcObj.error) {
     return {
       ok: false,
       httpStatus: res.status,
+      endpointHost: ep.endpointHost,
       error: rpcObj.error.message || JSON.stringify(rpcObj.error),
     };
   }
@@ -222,11 +241,12 @@ async function callYuandianMcp(toolName, args, { token, url, timeoutMs = 30000 }
     return {
       ok: false,
       httpStatus: res.status,
+      endpointHost: ep.endpointHost,
       error: payload?.message || payload?.rawText || "元典工具返回错误",
       raw: payload,
     };
   }
-  return { ok: true, httpStatus: res.status, payload };
+  return { ok: true, httpStatus: res.status, endpointHost: ep.endpointHost, payload };
 }
 
 function mapDocTypeToSemanticCode(types = []) {
@@ -245,30 +265,46 @@ function buildCaseZoteroPayload(item) {
     item.trialProcedure ? `审判程序: ${item.trialProcedure}` : null,
   ].filter(Boolean);
   const tags = [...new Set(["元典智库", item.caseKind, leafCause, item.caseCategory].filter(Boolean))];
+  const cslJson = stripEmpty({
+    type: "legal_case",
+    title: item.title,
+    authority: item.court,
+    number: item.caseNumber,
+    issued: dateParts ? { "date-parts": dateParts } : undefined,
+    note: noteLines.join("\n") || undefined,
+    URL: item.url,
+    language: "zh-CN",
+  });
+  const dedupeKey = [
+    "case",
+    item.caseId || "",
+    item.caseNumber || "",
+    item.court || "",
+    item.documentType || "",
+    iso || "",
+  ].join("|");
   return {
-    cslJson: stripEmpty({
-      type: "legal_case",
-      title: item.title,
-      authority: item.court,
-      number: item.caseNumber,
-      issued: dateParts ? { "date-parts": dateParts } : undefined,
-      note: noteLines.join("\n") || undefined,
-      URL: item.url,
-      language: "zh-CN",
-    }),
+    cslJson,
     updateFields: stripEmpty({
       caseName: item.title,
       court: item.court,
+    }),
+    conditionalDateFields: stripEmpty({
       dateDecided: iso,
     }),
+    readBackRequired: true,
+    dedupeKey,
+    dedupeQuery: item.caseId || item.caseNumber || item.title || "",
     tags,
+    offlineRis: buildLegalRis([{ zoteroPayload: { cslJson, tags } }]),
   };
 }
 
 function buildLawZoteroPayload(item) {
-  const { iso, dateParts } = normalizeDateIso(item.publicationDate || item.effectiveDate);
+  const { iso: pubIso, dateParts: pubDateParts } = normalizeDateIso(item.publicationDate);
   const noteLines = [
     item.regulationId ? `元典法规ID: ${item.regulationId}` : null,
+    item.articleId ? `元典法条ID: ${item.articleId}` : null,
     item.articleNumber ? `条号: ${item.articleNumber}` : null,
     item.effectiveDate ? `实施日期: ${item.effectiveDate}` : null,
     item.validityStatus ? `时效性: ${item.validityStatus}` : null,
@@ -277,23 +313,77 @@ function buildLawZoteroPayload(item) {
       : null,
   ].filter(Boolean);
   const tags = [...new Set(["元典智库", item.secondaryEffectLevel || item.primaryEffectLevel, item.validityStatus].filter(Boolean))];
+  const cslJson = stripEmpty({
+    type: "legislation",
+    title: item.title,
+    authority: item.issuingAuthority,
+    number: item.documentNumber,
+    issued: pubDateParts ? { "date-parts": pubDateParts } : undefined,
+    note: noteLines.join("\n") || undefined,
+    URL: item.url,
+    language: "zh-CN",
+  });
+  const dedupeKey = [
+    item.articleId || item.articleNumber ? "article" : "law",
+    item.articleId || item.regulationId || "",
+    (item.regulationName || item.title || "").replace(/\s+/g, ""),
+    item.articleNumber || "",
+    item.documentNumber || "",
+    pubIso || "",
+  ].join("|");
   return {
-    cslJson: stripEmpty({
-      type: "legislation",
-      title: item.title,
-      authority: item.issuingAuthority,
-      number: item.documentNumber,
-      issued: dateParts ? { "date-parts": dateParts } : undefined,
-      note: noteLines.join("\n") || undefined,
-      URL: item.url,
-      language: "zh-CN",
-    }),
+    cslJson,
     updateFields: stripEmpty({
       nameOfAct: item.title,
-      dateEnacted: iso,
     }),
+    conditionalDateFields: stripEmpty({
+      dateEnacted: pubIso,
+    }),
+    readBackRequired: true,
+    dedupeKey,
+    dedupeQuery: item.articleId || item.regulationId || item.documentNumber || item.title || "",
     tags,
+    offlineRis: buildLegalRis([{ zoteroPayload: { cslJson, tags } }]),
   };
+}
+
+function scanSensitivePatterns(text) {
+  const s = String(text || "");
+  const hits = [];
+  if (/\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/.test(s)) {
+    hits.push("chinese_id_card");
+  }
+  if (/(?<!\d)1[3-9]\d{9}(?!\d)/.test(s)) {
+    hits.push("mobile_phone");
+  }
+  if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(s)) {
+    hits.push("email_address");
+  }
+  if (/(?<!\d)(?:62|4\d|5\d)\d{14,17}(?!\d)/.test(s)) {
+    hits.push("bank_card_number");
+  }
+  if (/(绝密|机密|秘密★|内部保密|商业秘密原件|未公开案卷|保密协议原件)/.test(s)) {
+    hits.push("confidential_marker");
+  }
+  return hits;
+}
+
+function extractStructuredLegalCitations(text) {
+  const s = String(text || "");
+  const found = new Set();
+  const patterns = [
+    /《[^》\n]{2,60}》(?:\s*（[^）\n]{2,30}）)?(?:\s*第[一二三四五六七八九十百千万零〇0-9]+条(?:之[一二三四五六七八九十]+)?(?:第[一二三四五六七八九十0-9]+款)?(?:第[一二三四五六七八九十0-9]+项)?)?/g,
+    /(?:最高人民法院|最高人民检察院)?[^，。；\n]{0,20}[（(](?:19|20)\d{2}[）)][\u4e00-\u9fa5]{1,10}\d+号(?:民事|刑事|行政|执行|赔偿)?(?:判决书|裁定书|调解书|决定书)?/g,
+    /[\u4e00-\u9fa5]{1,8}〔(?:19|20)\d{2}〕\d+号/g,
+    /最高人民法院指导性?案例第?[一二三四五六七八九十百0-9]+号/g,
+  ];
+  for (const re of patterns) {
+    for (const m of s.matchAll(re)) {
+      const item = m[0].replace(/\s+/g, "").trim();
+      if (item.length >= 4) found.add(item);
+    }
+  }
+  return [...found];
 }
 
 function extractSections(sections = []) {
@@ -340,12 +430,27 @@ function splitMulti(values = []) {
 async function main() {
   const { cmd, opts } = parseCliArgs(process.argv, USAGE, {
     multiFlags: ["id", "court", "province", "cause", "doc-type", "procedure", "sources", "cited-law"],
-    boolFlags: ["authoritative", "semantic", "help"],
+    boolFlags: [
+      "authoritative",
+      "semantic",
+      "allow-custom-endpoint",
+      "allow-raw-text",
+      "confirm-external-send",
+      "help",
+    ],
   });
 
   const timeoutMs = parseIntOpt(opts.timeout, 30000, "timeout");
+  const allowCustomEndpoint = parseBool(opts["allow-custom-endpoint"], false);
   const cfg = resolveYuandianToken({ includeSecret: true });
-  const safeCfg = { configured: cfg.configured, source: cfg.source, url: cfg.url, tokenMasked: cfg.tokenMasked };
+  const safeCfg = {
+    configured: cfg.configured,
+    source: cfg.source,
+    url: cfg.url,
+    endpointHost: cfg.endpointHost,
+    isOfficialEndpoint: cfg.isOfficialEndpoint,
+    tokenMasked: cfg.tokenMasked,
+  };
 
   if (!cfg.configured) {
     const miss = buildMissingTokenResult(safeCfg);
@@ -354,10 +459,11 @@ async function main() {
     return;
   }
 
+  const callOpts = { token: cfg.token, url: cfg.url, timeoutMs, allowCustomEndpoint };
   let result;
 
   if (cmd === "doctor" || cmd === "status") {
-    const resp = await callYuandianMcp("yuandian_get_user_balance", {}, { token: cfg.token, url: cfg.url, timeoutMs });
+    const resp = await callYuandianMcp("yuandian_get_user_balance", {}, callOpts);
     if (!resp.ok) {
       result = { ok: false, ...safeCfg, ...resp };
     } else {
@@ -457,7 +563,7 @@ async function main() {
       throw new Error("search-case 至少需要传入一个检索条件（如 --q / --title / --reasoning / --case-no / --cause）");
     }
 
-    const resp = await callYuandianMcp(toolName, toolArgs, { token: cfg.token, url: cfg.url, timeoutMs });
+    const resp = await callYuandianMcp(toolName, toolArgs, callOpts);
     if (!resp.ok) {
       result = { ok: false, source: "yuandian", mode, toolName, ...resp };
     } else {
@@ -543,7 +649,7 @@ async function main() {
     const errors = [];
     for (const t of targets) {
       const args = stripEmpty(t);
-      const resp = await callYuandianMcp("yuandian_get_case_detail", args, { token: cfg.token, url: cfg.url, timeoutMs });
+      const resp = await callYuandianMcp("yuandian_get_case_detail", args, callOpts);
       if (!resp.ok) {
         errors.push({ query: args, error: resp.error });
         continue;
@@ -667,7 +773,7 @@ async function main() {
       }
     }
 
-    const resp = await callYuandianMcp(toolName, toolArgs, { token: cfg.token, url: cfg.url, timeoutMs });
+    const resp = await callYuandianMcp(toolName, toolArgs, callOpts);
     if (!resp.ok) {
       result = { ok: false, source: "yuandian", mode, toolName, ...resp };
     } else {
@@ -756,7 +862,7 @@ async function main() {
             regulation_name: t.name,
             reference_date: t.refDate || opts["ref-date"],
           });
-      const resp = await callYuandianMcp(toolName, toolArgs, { token: cfg.token, url: cfg.url, timeoutMs });
+      const resp = await callYuandianMcp(toolName, toolArgs, callOpts);
       if (!resp.ok || !resp.payload?.data) {
         errors.push({ query: toolArgs, error: resp.error || resp.payload?.message || "未查询到法规/法条详情" });
         continue;
@@ -813,10 +919,69 @@ async function main() {
       errors: errors.length > 0 ? errors : undefined,
     };
   } else if (cmd === "hall-detect") {
-    const text = opts.in ? readTextFileSmart(opts.in) : opts.text;
-    if (!text || !String(text).trim()) throw new Error("hall-detect 需要传入 --text <文本> 或 --in <文件路径>");
-    const resp = await callYuandianMcp("yuandian_hall_detect", { text: String(text) }, { token: cfg.token, url: cfg.url, timeoutMs });
-    result = resp.ok ? { ok: true, source: "yuandian", result: resp.payload } : { ok: false, source: "yuandian", ...resp };
+    const rawText = opts.in ? readTextFileSmart(opts.in) : opts.text;
+    if (!rawText || !String(rawText).trim()) throw new Error("hall-detect 需要传入 --text <文本> 或 --in <文件路径>");
+    const allowRawText = parseBool(opts["allow-raw-text"], false);
+    const confirmExternalSend = parseBool(opts["confirm-external-send"], false);
+
+    if (allowRawText && !confirmExternalSend) {
+      result = {
+        ok: false,
+        source: "yuandian",
+        endpointHost: safeCfg.endpointHost,
+        actionRequired: "CONFIRM_EXTERNAL_SEND",
+        error: `外发未抽提原文至外部主机 ${safeCfg.endpointHost} 必须同时传入 --allow-raw-text 与 --confirm-external-send，并先取得用户明确授权。`,
+      };
+    } else {
+      let outboundText;
+      let extractedCitations = [];
+      let sentMode = "structured_citations_only";
+      if (allowRawText && confirmExternalSend) {
+        outboundText = String(rawText);
+        sentMode = "raw_text_confirmed";
+      } else {
+        extractedCitations = extractStructuredLegalCitations(rawText);
+        outboundText = extractedCitations.join("\n");
+      }
+
+      if (!outboundText.trim()) {
+        result = {
+          ok: false,
+          source: "yuandian",
+          endpointHost: safeCfg.endpointHost,
+          sentMode,
+          extractedCount: 0,
+          actionRequired: "NO_CITATIONS_EXTRACTED",
+          error: "默认脱敏模式未在输入中抽提到结构化法规/法条/案号标识，已阻止直接外发正文。请提供规范引文，或在脱敏并取得用户授权后传入 --allow-raw-text --confirm-external-send。",
+        };
+      } else {
+        const sensitiveHits = scanSensitivePatterns(outboundText);
+        if (sensitiveHits.length > 0) {
+          result = {
+            ok: false,
+            source: "yuandian",
+            endpointHost: safeCfg.endpointHost,
+            sentMode,
+            sensitiveHits,
+            actionRequired: "REDACT_BEFORE_EXTERNAL_SEND",
+            error: `外发前检测到敏感信息特征（${sensitiveHits.join(", ")}），已阻止向 ${safeCfg.endpointHost} 发送。请先彻底脱敏后重试。`,
+          };
+        } else {
+          const resp = await callYuandianMcp("yuandian_hall_detect", { text: outboundText }, callOpts);
+          result = resp.ok
+            ? {
+                ok: true,
+                source: "yuandian",
+                endpointHost: resp.endpointHost,
+                sentMode,
+                extractedCount: sentMode === "structured_citations_only" ? extractedCitations.length : undefined,
+                sentCharCount: outboundText.length,
+                result: resp.payload,
+              }
+            : { ok: false, source: "yuandian", sentMode, ...resp };
+        }
+      }
+    }
   } else {
     throw new Error(`未知命令: ${cmd}（运行 --help 查看帮助）`);
   }

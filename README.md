@@ -24,14 +24,14 @@
   3. 重开终端/IDE 刷新 `PATH`。详细排障见 [setup-ego-lite.md](./skills/pkulaw-search/references/setup-ego-lite.md)。
 - **数据库账号**：用户需本人在浏览器中手动登录中国知网与北大法宝（支持个人/律所账号、微信扫码或高校 CARSI / 校园网机构认证）。本工具**绝不代填密码、绝不绕过验证码**。
 
-### 2. 强烈推荐选配：`zotero-mcp`（文献一键入库与 PDF 挂接）
-本插件**未**在 `mcp_config.json` 中强绑 `zotero-mcp`，以免未安装 `uv` / Zotero 的用户启动报错或与已有全局 `zotero` MCP 撞名。强烈推荐法学研究者选配：
+### 2. 推荐选配：`zotero-mcp-server` 文献入库与附件挂接
+本插件未在 `mcp_config.json` 中强制绑定 Zotero MCP，避免未安装 `uv` 或 Zotero 时启动报错或与已有全局配置重名。
 
-1. **手动开启 Zotero 本地 API（必需步骤）**：安装 **Zotero 7+**，打开 **设置（Settings）→ 高级（Advanced）**，手动勾选 **“允许此计算机上的其他应用程序与 Zotero 通讯”**（勾选后下方会显示 `可用于 http://localhost:23119/api/`）；首次执行写入操作时，在 Zotero 弹出的授权框中点击 **“始终允许（Always Allow）”** 保存本地写入授权：
+1. **开启 Zotero 本地 API**：本地只读需 **Zotero 7+**，本地写入与附件挂载需 **Zotero 10+**。打开 **设置 -> 高级**，勾选 **“允许此计算机上的其他应用程序与 Zotero 通讯”**，勾选后界面显示 `可用于 http://localhost:23119/api/`；首次本地写入时在 Zotero 弹窗点击 **“始终允许”** 完成写入授权：
 
    ![Zotero 本地 API 设置开关](./skills/law-paper-writing/references/images/zotero-local-api-setting.png)
 
-2. 运行 `uv tool install zotero-mcp`；
+2. 运行 `uv tool install zotero-mcp-server` 安装支持本地写入的包，安装后提供的命令名仍为 `zotero-mcp`，切勿误装只读包 `zotero-mcp`；
 3. 在 Agent 的全局 `mcp_config.json` 中添加：
    ```json
    {
@@ -45,8 +45,8 @@
      }
    }
    ```
-- 配置后，调用 `zotero` MCP 前会自动执行 `ensure-zotero` 检查运行态（未运行时后台自动启动 Zotero），随后 `cnki-search`、`pkulaw-search` 与 `law-paper-writing` 会自动利用 `zotero_add_item` / `zotero_update_item` / `zotero_attach_file` 入库论文、案例、法规及官方原件；
-- 未配置时，自动通过 `cnki.mjs cite --ris refs.ris` 生成标准 `.ris`/`.bib` 书目文件，零报错兜底。详细步骤见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
+- 本地只读检索仅需 `ensure-zotero` 确认 `readReady: true`；本地写入前须先运行 `ensure-zotero`，再调用 `zotero_write_capabilities` 核实本地写入模式，禁止未经授权切入 `hybrid` 或云端写入；
+- 未安装或写入受阻时，知网文献可通过 `cnki.mjs cite --ris refs.ris` 导出 `.ris`/`.bib`，法宝与元典法律条目通过 `zoteroPayload.cslJson` 与 `zoteroPayload.offlineRis` 保留正确 `CASE`/`STAT` 类型离线归档。详见 [setup-zotero-mcp.md](./skills/law-paper-writing/references/setup-zotero-mcp.md)。
 
 ### 3. 强烈推荐选配：元典智库 MCP（北大法宝限流/无浏览器时的法条与类案回退源）
 本插件**不内置任何 API Token**，也不在插件级 `mcp_config.json` 中强绑。当北大法宝触发限流风控、滑块受阻、未安装 `ego lite` 或需要自然语言语义找类案/按条号查法条时，可无缝回退至 **元典智库开放平台 MCP**：
