@@ -1416,11 +1416,13 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
     }
   }
 
-  const matchesAnchor = (elText, query) => {
+  const isTocParagraph = (el) => /PAGEREF|TOC\s+\\o/.test(el.xml);
+  const matchesAnchor = (el, query) => {
+    if (isTocParagraph(el)) return false;
     const q = String(query || "").trim();
     if (!q) return false;
-    if (elText.includes(q)) return true;
-    const compactText = elText.replace(/\s+/g, "");
+    if (el.text.includes(q)) return true;
+    const compactText = el.text.replace(/\s+/g, "");
     const compactQ = q.replace(/\s+/g, "");
     return Boolean(compactQ) && compactText.includes(compactQ);
   };
@@ -1435,10 +1437,10 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
       bodyStart = br.startIndex;
       bodyEnd = br.endIndex;
     } else if (br.startText) {
-      bodyStart = working.findIndex((el) => matchesAnchor(el.text, br.startText));
+      bodyStart = working.findIndex((el) => matchesAnchor(el, br.startText));
       if (bodyStart < 0) throw new Error(`template-map 未找到 bodyRange.startText: "${br.startText}"`);
       if (br.endText) {
-        const endPos = working.findIndex((el, i) => i > bodyStart && matchesAnchor(el.text, br.endText));
+        const endPos = working.findIndex((el, i) => i > bodyStart && matchesAnchor(el, br.endText));
         if (endPos < 0) throw new Error(`template-map 未找到 bodyRange.endText: "${br.endText}"`);
         bodyEnd = endPos - 1;
       } else {
@@ -1467,11 +1469,11 @@ export function buildDocxFromTemplateBuffer(markdown, templateBuffer, options = 
       let rs = Number.isInteger(rr.startIndex) ? rr.startIndex : -1;
       let re = Number.isInteger(rr.endIndex) ? rr.endIndex : -1;
       if (rs < 0 && rr.startText) {
-        rs = working.findIndex((el) => matchesAnchor(el.text, rr.startText));
+        rs = working.findIndex((el) => matchesAnchor(el, rr.startText));
       }
       if (rs >= 0) {
         if (re < 0 && rr.endText) {
-          const ep = working.findIndex((el, i) => i >= rs && matchesAnchor(el.text, rr.endText));
+          const ep = working.findIndex((el, i) => i >= rs && matchesAnchor(el, rr.endText));
           re = ep >= 0 ? ep : rs;
         }
         if (re < 0) {
