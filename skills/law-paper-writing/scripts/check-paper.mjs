@@ -1,0 +1,583 @@
+#!/usr/bin/env node
+/**
+ * 法学论文写作质量与去 AI 门禁检查脚本
+ * 零外部依赖，Node.js >= 18，覆盖上财法学四维十四项、深层结构污染、摘要规则与双轨引注核验。
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+const USAGE = `法学论文写作去 AI 与合规门禁检查脚本 (check-paper.mjs)
+
+用法:
+  node check-paper.mjs <file.md | -> [选项]
+
+选项:
+  --scope <mode>         检查范围: all(默认) | body | abstract | citations
+  --cite-mode <mode>     引注检查模式: dual(默认) | clic | gbt7714
+  --cite-style <style>   法学脚注体例: clsci(法学引注手册默认) | faxuejia(允许刊名前加“载”)
+  --gbt-version <ver>    GB/T 7714 版本标签: 2015(默认) | 2025
+  --paper-type <type>    论文类型: doctrinal(教义学默认) | empirical(实证研究，允许摘要保留样本与方法说明)
+  --allow-pending        存在 [待核验] 标记时不视为阻塞项，仅计入统计
+  --json                 以 JSON 格式输出完整报告
+  --help                 显示帮助信息
+`;
+
+const BANNED_PHRASES = [
+  { rule: "R1.1", label: "稀释立场套话", re: /值得注意的是|既有研究表明|不可否认的是/g },
+  { rule: "R1.2", label: "模板化总结过渡词", re: /综上所述|不难发现|由此可见|总而言之/g },
+  { rule: "R1.3", label: "抹平学术争议话术", re: /学界普遍认为|学界一致认为|理论界普遍认为/g },
+  {
+    rule: "R3.2",
+    label: "空泛修饰或无依据拔高",
+    re: /填补了?[^，。；]{0,8}空白|首次系统考察|具有重要意义|日益凸显|广泛关注|全面发展|深刻影响|(?:进行了|作了|开展)深入研究|赋能|抓手|护城河|底层逻辑|压舱石|数字浪潮/g,
+  },
+  {
+    rule: "R5.4",
+    label: "编辑或模型过程残留",
+    re: /按源稿|源稿的导航|材料不足以相连|本轮扫描|候选外|希望以上内容对您有所帮助|截至我的训练更新|基于可用信息/g,
+  },
+];
+
+const ORDINAL_RE = /首先|其次|再次|最后/g;
+const PARALLEL_RE = /既[^。！？\n]{1,25}也[^。！？\n]{1,25}更|不是[^。！？\n]{1,25}而是/g;
+const FAKE_RANK_LEAD_RE = /^(?:最典型的是|最典型|最容易|也容易|类似的还有|同样容易|更麻烦的是|更重要的是)/;
+const SLOGAN_SHORT_RE = /^(?:答案很清楚|问题也出在这里|这才是关键|值得停下来想想|这恰恰说明问题所在)[。！]?$/;
+
+const MODERN_WORD_RE = /若干|必须|无须|须知|即使|即便|立即|即时|即将|当即|随即|即刻|即期|仍然|仍旧|若无|倘若|如若|即便如此/g;
+const STIFF_CHAR_RE = /[仍须若即]/g;
+const AI_PUNCT_RE = /[“：（；]/g;
+const ALL_PUNCT_RE = /[，。、；：（）“”‘’？！]/g;
+const DOC_NO_PAREN_RE = /（[^）]{1,24}号）/g;
+const LIST_LABEL_RE = /^\s*(?:[-*+]|\d+[.)])\s*[^，。；：\n]{1,16}：/;
+const TABLE_LINE_RE = /^\s*\|/;
+const PENDING_RE = /\[待核验(?:[：:][^\]]*)?\]/g;
+const PENDING_PAGE_RE = /第\[待核引文页\]页/g;
+const FOOTNOTE_DEF_RE = /^\s*(?:\[\^(\d+)\]:|([①②③④⑤⑥⑦⑧⑨⑩]|\d+\.)\s+)(.+)$/;
+const FOOTNOTE_REF_RE = /\[\^(\d+)\]/g;
+const FAKE_SUPERSCRIPT_RE = /[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g;
+const GBT_REF_RE = /^\s*\[(\d+)\]\s*(.+)$/;
+const DOI_RE = /(?:DOI\s*[:：]|https?:\/\/(?:dx\.)?doi\.org\/)/i;
+const DOC_TYPE_RE = /\[(?:J|M|D|C|N|R|S|G|Z|EB|DB|CP|P|A)(?:\/[A-Z]{2})?\]/;
+const HEADING_RE = /^\s{0,3}(#{1,6})\s*(.+?)\s*$/;
+const INTRO_OUTRO_RE = /引\s*言|导\s*言|导\s*论|绪\s*论|问题的提出|结\s*语|结\s*论|余\s*论/;
+const STATUTE_BLOCK_RE = /^\s*>/;
+const FOOTNOTE_MARK_RE = /\[\^\d+\]|[¹²³⁴⁵⁶⁷⁸⁹⁰]+|[①②③④⑤⑥⑦⑧⑨⑩]/g;
+const DOC_NO_BAD_PAREN_RE = /[\u4e00-\u9fff]{2,10}[（(](?:19|20)\d{2}[）)]\d+号/;
+const FOREIGN_BRACKET_RE = /(?:^|[：:，,]\s*)\[[\u4e00-\u9fff]{1,3}\][^\s]/;
+const EN_CITE_PAGE_RE = /[A-Za-z]{3,}.*,\s*(?:19|20)\d{2},\s*pp?\.\s*\d+/;
+const PROTECTED_QUOTE_RE = /“[^”]{10,}”|《[^》]+》/g;
+
+function makeHit(line, rule, msg, snippet) {
+  return {
+    line,
+    rule,
+    msg,
+    snippet: String(snippet || "").trim().slice(0, 90),
+  };
+}
+
+function parseArgs(argv) {
+  const opts = {
+    target: null,
+    scope: "all",
+    citeMode: "dual",
+    citeStyle: "clsci",
+    gbtVersion: "2015",
+    paperType: "doctrinal",
+    allowPending: false,
+    asJson: false,
+    help: false,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") opts.help = true;
+    else if (a === "--json") opts.asJson = true;
+    else if (a === "--allow-pending") opts.allowPending = true;
+    else if (a === "--scope") opts.scope = argv[++i];
+    else if (a === "--cite-mode") opts.citeMode = argv[++i];
+    else if (a === "--cite-style") opts.citeStyle = argv[++i];
+    else if (a === "--gbt-version") opts.gbtVersion = argv[++i];
+    else if (a === "--paper-type") opts.paperType = argv[++i];
+    else if (!a.startsWith("-") || a === "-") opts.target = a;
+    else throw new Error(`未知选项: ${a}`);
+  }
+  if (!["all", "body", "abstract", "citations"].includes(opts.scope)) {
+    throw new Error(`无效的 --scope: ${opts.scope}`);
+  }
+  if (!["dual", "clic", "gbt7714"].includes(opts.citeMode)) {
+    throw new Error(`无效的 --cite-mode: ${opts.citeMode}`);
+  }
+  if (!["clsci", "faxuejia"].includes(opts.citeStyle)) {
+    throw new Error(`无效的 --cite-style: ${opts.citeStyle}`);
+  }
+  if (!["2015", "2025"].includes(opts.gbtVersion)) {
+    throw new Error(`无效的 --gbt-version: ${opts.gbtVersion}`);
+  }
+  if (!["doctrinal", "empirical"].includes(opts.paperType)) {
+    throw new Error(`无效的 --paper-type: ${opts.paperType}`);
+  }
+  return opts;
+}
+
+function splitSections(lines, allowBareCitations = false) {
+  const sec = {
+    abstract: [],
+    keywords: [],
+    body: [],
+    footnotes: [],
+    references: [],
+  };
+  let mode = "body";
+  let inFence = false;
+  let seenSectionHeading = false;
+  let inIntroOutro = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    const s = raw.trim();
+    if (s.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    const mh = raw.match(HEADING_RE);
+    if (mh) {
+      const level = mh[1].length;
+      const title = mh[2];
+      if (level >= 2) seenSectionHeading = true;
+      if (/摘\s*要/.test(title)) {
+        mode = "abstract";
+      } else if (/参考文献/.test(title)) {
+        mode = "references";
+      } else if (/脚\s*注|注\s*释/.test(title)) {
+        mode = "footnotes";
+      } else {
+        mode = "body";
+        inIntroOutro = INTRO_OUTRO_RE.test(title);
+      }
+      continue;
+    }
+
+    if (/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])/.test(s)) {
+      const body = s.replace(/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
+      if (body) sec.abstract.push([lineNo, body]);
+      else mode = "abstract";
+      continue;
+    }
+    if (/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(s)) {
+      const kwBody = s.replace(/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
+      sec.keywords.push([lineNo, kwBody]);
+      if (mode === "abstract") mode = "body";
+      continue;
+    }
+
+    if (mode === "references" || (allowBareCitations && !seenSectionHeading && GBT_REF_RE.test(raw))) {
+      if (s) sec.references.push([lineNo, raw]);
+      continue;
+    }
+    if (
+      mode === "footnotes" ||
+      /^\s*\[\^\d+\]:/.test(raw) ||
+      (allowBareCitations && !seenSectionHeading && FOOTNOTE_DEF_RE.test(raw))
+    ) {
+      if (s) sec.footnotes.push([lineNo, raw]);
+      continue;
+    }
+    if (mode === "abstract") {
+      if (s) sec.abstract.push([lineNo, raw]);
+      continue;
+    }
+    if (s) {
+      const tag = inIntroOutro || !seenSectionHeading ? "IO" : "BODY";
+      sec.body.push([lineNo, tag, raw]);
+    }
+  }
+  return sec;
+}
+
+function checkBody(items, fails, warns) {
+  let stiffTotal = 0;
+  let charTotal = 0;
+  let aiPunct = 0;
+  let allPunct = 0;
+  const parallelLines = [];
+  const benwenHits = [];
+  const countryTerms = new Set();
+  let consecutiveFakeRanks = 0;
+
+  for (const [lineNo, tag, raw] of items) {
+    if (STATUTE_BLOCK_RE.test(raw) || TABLE_LINE_RE.test(raw)) {
+      consecutiveFakeRanks = 0;
+      continue;
+    }
+    const plain = raw.replace(/[*_`]/g, "");
+    const scanText = plain.replace(PROTECTED_QUOTE_RE, (m) => " ".repeat(m.length));
+
+    for (const { rule, label, re } of BANNED_PHRASES) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(scanText)) !== null) {
+        fails.push(makeHit(lineNo, rule, `命中${label}：${m[0]}`, plain));
+      }
+    }
+
+    const ordinals = scanText.match(ORDINAL_RE) || [];
+    if (ordinals.length >= 3) {
+      fails.push(makeHit(lineNo, "R1.2", "同段密集堆砌模板序数词（首先/其次/再次/最后）", plain));
+    }
+
+    const parallels = scanText.match(PARALLEL_RE) || [];
+    if (parallels.length >= 2) {
+      fails.push(makeHit(lineNo, "R1.2", "同段反复使用演讲式工整句式", plain));
+    } else if (parallels.length === 1) {
+      parallelLines.push([lineNo, plain]);
+    }
+
+    if (FAKE_RANK_LEAD_RE.test(plain.trim())) {
+      consecutiveFakeRanks += 1;
+      if (consecutiveFakeRanks >= 2) {
+        warns.push(makeHit(lineNo, "R5.1", "连续段落以“最典型/最容易/也容易”等假排名开头，疑似隐藏排比", plain));
+      }
+    } else {
+      consecutiveFakeRanks = 0;
+    }
+
+    if (SLOGAN_SHORT_RE.test(plain.trim())) {
+      warns.push(makeHit(lineNo, "R5.2", "出现脱离论证推进的短句口号，建议删除或补足实质判断", plain));
+    }
+
+    if (FAKE_SUPERSCRIPT_RE.test(plain)) {
+      FAKE_SUPERSCRIPT_RE.lastIndex = 0;
+      warns.push(makeHit(lineNo, "R4.4", "正文使用手打上标字符，建议统一改用 Markdown 真实脚注语法 [^n]", plain));
+    }
+
+    if (tag !== "IO") {
+      const bm = scanText.match(/本文/g) || [];
+      for (let k = 0; k < bm.length; k++) benwenHits.push([lineNo, plain]);
+    }
+
+    const noLaw = plain.replace(/《[^》]*中华人民共和国[^》]*》/g, "");
+    const woguoCount = (noLaw.match(/我国/g) || []).length;
+    if (woguoCount >= 3) {
+      fails.push(makeHit(lineNo, "R2.3", "单段机械堆砌“我国”达到 3 次及以上", plain));
+    }
+    if (noLaw.includes("我国")) countryTerms.add("我国");
+    if (noLaw.includes("中华人民共和国")) countryTerms.add("中华人民共和国");
+
+    FOOTNOTE_MARK_RE.lastIndex = 0;
+    const marks = [...plain.matchAll(FOOTNOTE_MARK_RE)];
+    const sentCnt = (plain.match(/[。！？]/g) || []).length;
+    if (sentCnt >= 2 && marks.length === 1 && marks[0].index + marks[0][0].length >= plain.trim().length - 2) {
+      warns.push(makeHit(lineNo, "R4.2", "多句段落仅在段尾出现角标，请核查是否将引用内容与作者自述混排", plain));
+    }
+
+    const cleanMetric = scanText.replace(PENDING_RE, "").replace(PENDING_PAGE_RE, "").replace(LIST_LABEL_RE, "");
+    const zhChars = (cleanMetric.match(/[\u4e00-\u9fff]/g) || []).length;
+    charTotal += zhChars;
+    const stiffCnt = (cleanMetric.replace(MODERN_WORD_RE, "").match(STIFF_CHAR_RE) || []).length;
+    stiffTotal += stiffCnt;
+    if (stiffCnt >= 4) {
+      fails.push(makeHit(lineNo, "R2.1", `单段高频使用生硬单字仍/须/若/即共 ${stiffCnt} 次`, plain));
+    }
+
+    const punctText = cleanMetric.replace(DOC_NO_PAREN_RE, "");
+    aiPunct += (punctText.match(AI_PUNCT_RE) || []).length;
+    allPunct += (punctText.match(ALL_PUNCT_RE) || []).length;
+  }
+
+  if (benwenHits.length >= 2) {
+    for (const [ln, txt] of benwenHits) {
+      fails.push(makeHit(ln, "R2.5", "正文非导言/结语段反复出现“本文”表态", txt));
+    }
+  } else if (benwenHits.length === 1) {
+    const [ln, txt] = benwenHits[0];
+    warns.push(makeHit(ln, "R2.5", "正文非导言/结语段出现“本文”，建议直接陈述论断", txt));
+  }
+
+  if (
+    parallelLines.length > 0 &&
+    ((charTotal < 1500 && parallelLines.length >= 2) ||
+      (charTotal >= 1500 && parallelLines.length / (charTotal / 1000) > 1.0))
+  ) {
+    for (const [ln, txt] of parallelLines) {
+      fails.push(makeHit(ln, "R1.2", "全文反复使用演讲式工整句式", txt));
+    }
+  }
+
+  if (charTotal >= 200 && stiffTotal / (charTotal / 500) > 4.5) {
+    fails.push(makeHit(0, "R2.1", `全篇生硬单字仍/须/若/即密度过高：${stiffTotal} 次 / ${charTotal} 字`, ""));
+  }
+
+  if (allPunct >= 12 && aiPunct >= 6 && aiPunct / allPunct > 0.3) {
+    const pct = Math.round((aiPunct / allPunct) * 100);
+    fails.push(makeHit(0, "R2.2", `高频异常标点占比过高：${aiPunct}/${allPunct} (${pct}%)`, ""));
+  }
+
+  if (countryTerms.has("我国") && countryTerms.has("中华人民共和国")) {
+    warns.push(makeHit(0, "R2.3", "正文非法律全称处同时混用“我国”与“中华人民共和国”，建议统一", ""));
+  }
+}
+
+function checkAbstract(absItems, kwItems, paperType, fails, warns) {
+  if (absItems.length === 0) return;
+  if (absItems.length > 1) {
+    fails.push(makeHit(absItems[1][0], "ABS.2", `摘要应为单段落，当前共 ${absItems.length} 段`, absItems[1][1]));
+  }
+  const full = absItems.map(([, t]) => t.trim()).join("");
+  const ln = absItems[0][0];
+  const count = full.replace(/\s+/g, "").length;
+  if (count < 200 || count > 300) {
+    fails.push(makeHit(ln, "ABS.1", `摘要字数应在 200 至 300 字之间，当前 ${count} 字`, full));
+  }
+  const forb = full.match(/本文|笔者|本人|作者认为/);
+  if (forb) {
+    fails.push(makeHit(ln, "ABS.3", `摘要不得出现第一人称或元主语“${forb[0]}”`, full));
+  }
+  if (/[？！?!]/.test(full)) {
+    fails.push(makeHit(ln, "ABS.4", "摘要应全部使用陈述句，不得出现问号或感叹号", full));
+  }
+  if (paperType === "empirical" && !/(样本|裁判文书|案例|实证|统计|回归|判决)/.test(full)) {
+    warns.push(makeHit(ln, "ABS.6", "实证研究摘要建议保留必要的样本规模与方法信息", full));
+  }
+  if (kwItems.length > 0) {
+    const [kLn, kTxt] = kwItems[0];
+    const kws = kTxt.split(/[;；、，,\s]+/).map((x) => x.trim()).filter(Boolean);
+    if (kws.length < 3 || kws.length > 5) {
+      warns.push(makeHit(kLn, "ABS.5", `关键词建议为 3 至 5 个实体词，当前 ${kws.length} 个`, kTxt));
+    }
+  }
+}
+
+function checkClic(footnotes, citeStyle, fails, warns) {
+  for (const [ln, raw] of footnotes) {
+    const m = raw.match(FOOTNOTE_DEF_RE);
+    const txt = (m ? m[3] : raw).trim();
+    if (!txt) continue;
+
+    const isEnCite =
+      EN_CITE_PAGE_RE.test(txt) ||
+      (!/[《》]/.test(txt) && (txt.match(/[A-Za-z]+/g) || []).length >= 4);
+
+    if (!isEnCite && /(?:^|[\s，,])(?:[Pp]\.\s*\d+|页\s*\d+|第[一二三四五六七八九十百]+页)/.test(txt)) {
+      fails.push(makeHit(ln, "CLIC.1", "页码格式不规范，应使用阿拉伯数字“第X页”", txt));
+    }
+    if (citeStyle === "clsci" && /载于?《/.test(txt) && !/主编|集刊|论丛|公报|论文集|文集/.test(txt)) {
+      fails.push(makeHit(ln, "CLIC.2", "按法学引注手册体例，期刊论文引注不应加“载/载于”；若投《法学家》请传 --cite-style faxuejia", txt));
+    }
+    if (/《[^》]*《/.test(txt)) {
+      fails.push(makeHit(ln, "CLIC.3", "书名号嵌套错误，内层应改用单书名号〈〉", txt));
+    }
+    if (/最高院|北大出版社|[^\s：:《]+著《/.test(txt)) {
+      fails.push(makeHit(ln, "CLIC.4", "存在非规范简称或“著《”格式，应写全称并用“作者：《书名》”", txt));
+    }
+    if (DOC_NO_BAD_PAREN_RE.test(txt)) {
+      fails.push(makeHit(ln, "CLIC.5", "规范性文件或司法解释发文字号应使用六角括号〔YYYY〕", txt));
+    }
+    if (FOREIGN_BRACKET_RE.test(txt)) {
+      warns.push(makeHit(ln, "CLIC.6", "外籍作者国籍方括号后建议保留空格", txt));
+    }
+    if (!isEnCite && /[\u4e00-\u9fff]/.test(txt) && !txt.endsWith("。")) {
+      warns.push(makeHit(ln, "CLIC.7", "中文脚注建议以中文句号收尾", txt));
+    }
+  }
+}
+
+function checkFootnoteLinkage(lines, fails) {
+  const refs = new Map();
+  const defs = new Map();
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    if (raw.trim().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const dm = raw.match(/^\s*\[\^(\d+)\]:/);
+    if (dm) {
+      const id = dm[1];
+      if (defs.has(id)) {
+        fails.push(makeHit(lineNo, "FN.DUP", `脚注定义 [^${id}] 重复出现`, raw));
+      } else {
+        defs.set(id, lineNo);
+      }
+      continue;
+    }
+    FOOTNOTE_REF_RE.lastIndex = 0;
+    let rm;
+    while ((rm = FOOTNOTE_REF_RE.exec(raw)) !== null) {
+      const id = rm[1];
+      if (!refs.has(id)) refs.set(id, lineNo);
+    }
+  }
+  for (const [id, ln] of refs) {
+    if (!defs.has(id)) {
+      fails.push(makeHit(ln, "FN.MISSING_DEF", `正文脚注角标 [^${id}] 缺少对应的脚注定义`, `[^${id}]`));
+    }
+  }
+  for (const [id, ln] of defs) {
+    if (!refs.has(id)) {
+      fails.push(makeHit(ln, "FN.ORPHAN_DEF", `脚注定义 [^${id}] 在正文中未被引用`, `[^${id}]:`));
+    }
+  }
+}
+
+function checkGbt7714(refs, gbtVersion, fails, warns) {
+  let expected = 1;
+  const seenBodies = new Set();
+  for (const [ln, raw] of refs) {
+    const s = raw.trim();
+    if (DOI_RE.test(s)) {
+      fails.push(makeHit(ln, "GBT.1", `GB/T 7714-${gbtVersion} 参考文献残留 DOI 字段，必须清除`, s));
+    }
+    const m = s.match(GBT_REF_RE);
+    if (!m) {
+      warns.push(makeHit(ln, "GBT.2", "参考文献条目缺少标准顺序编码 [序号]", s));
+      continue;
+    }
+    const num = Number(m[1]);
+    const body = m[2].trim();
+    if (num !== expected) {
+      fails.push(makeHit(ln, "GBT.2", `参考文献序号不连续：期望 [${expected}]，实际 [${num}]`, s));
+    }
+    expected = num + 1;
+    if (!DOC_TYPE_RE.test(body)) {
+      fails.push(makeHit(ln, "GBT.3", "缺少合法 GB/T 7714 文献类型标识", s));
+    }
+    const norm = body.replace(/\s+/g, "");
+    if (seenBodies.has(norm)) {
+      fails.push(makeHit(ln, "GBT.4", "存在重复参考文献条目", s));
+    }
+    seenBodies.add(norm);
+    if (!body.endsWith(".")) {
+      warns.push(makeHit(ln, "GBT.5", "GB/T 7714 条目建议以英文句点收尾", s));
+    }
+  }
+}
+
+export function auditPaperText(
+  text,
+  {
+    scope = "all",
+    citeMode = "dual",
+    citeStyle = "clsci",
+    gbtVersion = "2015",
+    paperType = "doctrinal",
+    allowPending = false,
+  } = {},
+) {
+  const lines = String(text || "").split(/\r?\n/);
+  const fails = [];
+  const warns = [];
+  const pending = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const line = lines[i];
+    PENDING_RE.lastIndex = 0;
+    let m;
+    while ((m = PENDING_RE.exec(line)) !== null) {
+      pending.push({ line: lineNo, marker: m[0] });
+    }
+    PENDING_PAGE_RE.lastIndex = 0;
+    while ((m = PENDING_PAGE_RE.exec(line)) !== null) {
+      pending.push({ line: lineNo, marker: m[0] });
+    }
+  }
+
+  if (scope === "abstract") {
+    const nonEmpty = lines.map((l, idx) => [idx + 1, l.trim()]).filter(([, l]) => Boolean(l));
+    const kw = nonEmpty
+      .filter(([, l]) => /^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(l))
+      .map(([i, l]) => [i, l.replace(/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim()]);
+    const absLines = [];
+    for (const [i, l] of nonEmpty) {
+      if (/^(?:\*\*)?关键词(?:[：:]\*\*|\*\*[：:]|[：:])/.test(l) || HEADING_RE.test(l)) continue;
+      const cleaned = l.replace(/^(?:\*\*)?摘要(?:[：:]\*\*|\*\*[：:]|[：:])\s*/, "").trim();
+      if (cleaned) absLines.push([i, cleaned]);
+    }
+    checkAbstract(absLines, kw, paperType, fails, warns);
+  } else {
+    const sec = splitSections(lines, scope === "citations");
+    if (scope === "body" || scope === "all") {
+      checkBody(sec.body, fails, warns);
+    }
+    if (scope === "all") {
+      checkAbstract(sec.abstract, sec.keywords, paperType, fails, warns);
+      checkFootnoteLinkage(lines, fails);
+    }
+    if (scope === "citations" || scope === "all") {
+      if (citeMode === "dual" || citeMode === "clic") {
+        checkClic(sec.footnotes, citeStyle, fails, warns);
+      }
+      if (citeMode === "dual" || citeMode === "gbt7714") {
+        checkGbt7714(sec.references, gbtVersion, fails, warns);
+      }
+    }
+  }
+
+  const pendingBlocked = !allowPending && pending.length > 0;
+  const status = fails.length === 0 && !pendingBlocked ? "PASS" : "FAIL";
+
+  return {
+    status,
+    scope,
+    citeMode,
+    citeStyle,
+    gbtVersion,
+    paperType,
+    hardFailCount: fails.length,
+    warningCount: warns.length,
+    pendingCount: pending.length,
+    pendingBlocked,
+    hardFails: fails,
+    warnings: warns,
+    pendingVerifications: pending,
+  };
+}
+
+function main() {
+  let opts;
+  try {
+    opts = parseArgs(process.argv);
+  } catch (err) {
+    console.error(`参数错误: ${err.message}`);
+    process.exit(2);
+  }
+  if (opts.help || !opts.target) {
+    console.log(USAGE);
+    process.exit(opts.help ? 0 : 2);
+  }
+  const text =
+    opts.target === "-"
+      ? fs.readFileSync(0, "utf8")
+      : fs.readFileSync(path.resolve(opts.target), "utf8");
+  const res = auditPaperText(text, opts);
+  if (opts.asJson) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(
+      `[${res.status}] fails=${res.hardFailCount} warns=${res.warningCount} pending=${res.pendingCount}`,
+    );
+    for (const item of res.hardFails) {
+      console.log(`  FAIL L${item.line} [${item.rule}] ${item.msg}`);
+    }
+    for (const item of res.warnings) {
+      console.log(`  WARN L${item.line} [${item.rule}] ${item.msg}`);
+    }
+    for (const item of res.pendingVerifications) {
+      console.log(`  TODO L${item.line} ${item.marker}`);
+    }
+  }
+  process.exit(res.status === "PASS" ? 0 : 1);
+}
+
+const isEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+if (isEntry) {
+  main();
+}
