@@ -1,6 +1,6 @@
 # 元典智库 MCP 回退接口首次配置指南（法条与类案检索回退）
 
-当北大法宝 V6（`pkulaw.mjs`）遇到以下任一情形时，可无缝回退至 **元典智库开放平台 MCP**（`https://open.chineselaw.com/mcp`）完成法条检索、类案检索、全文提取与法律幻觉校验：
+当北大法宝 V6 `pkulaw.mjs` 遇到以下任一情形时，可自动回退至 **元典智库开放平台 MCP** `https://open.chineselaw.com/mcp` 完成法条检索、类案检索、全文提取与法律幻觉校验：
 
 - 北大法宝触发限流风控（`rateLimited: true` / 进入防限流冷却期）或频繁弹出人机滑块；
 - 本机未安装 `ego lite`（或处于 Linux 环境）；
